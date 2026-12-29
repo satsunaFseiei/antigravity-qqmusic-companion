@@ -3,11 +3,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { sanitizeConfig, summarizeMentionAlbums } from '../tools/lib/config.mjs'
+import { analyzeSharedTaste, computeMentionSummary, readConfig, readPersona, sanitizeConfig, summarizeMentionAlbums, writePersona } from '../tools/lib/config.mjs'
 import {
   buildCronExpression,
   buildSchedulePrompt,
   syncScheduleSidecar,
+  toWorkspaceFileUri,
 } from '../tools/lib/schedule.mjs'
 import { fetchMentionAlbumsPaginated, parseCacheLimit } from '../tools/lib/mention-sync.mjs'
 
@@ -120,11 +121,36 @@ test('buildSchedulePrompt and syncScheduleSidecar generate valid Antigravity sid
     assert.equal(raw.restart_policy, 'always')
     assert.equal(raw.display_name, 'QQ音乐定时寻碟与留评')
     assert.equal(raw.args[0], 'CRON_TZ=Asia/Shanghai 30 21 * * *')
-    assert.equal(raw.args[1], 'agentapi')
-    assert.equal(raw.args[2], 'new-conversation')
-    assert.equal(raw.args[3], '--')
-    assert.ok(raw.args[4].includes('推荐新专辑'))
+    assert.equal(raw.args[1], '--reuse-conversation')
+    assert.equal(raw.args[2], 'agentapi')
+    assert.equal(raw.args[3], 'new-conversation')
+    assert.equal(raw.args[4], '--model=flash')
+    assert.equal(raw.args[5], '--')
+    assert.ok(raw.args[6].includes('推荐新专辑'))
     assert.deepEqual(raw.agent_permissions.access_grants, ['command(node)'])
+
+    // Test custom trigger options (no reuse, pro model, workspaceUri)
+    assert.equal(toWorkspaceFileUri('D:\\music\\notes'), 'file:///D:/music/notes')
+    assert.equal(toWorkspaceFileUri('file:///tmp/ws'), 'file:///tmp/ws')
+    const customCfg = sanitizeConfig({
+      ...baseCfg,
+      trigger: {
+        targetMode: 'workspace_new',
+        projectId: 'proj-123',
+        workspaceUri: 'D:\\music\\notes',
+        reuseConversation: false,
+        model: 'pro',
+      },
+    })
+    assert.equal(customCfg.trigger.targetMode, 'workspace_new')
+    assert.equal(customCfg.trigger.model, 'pro')
+    const meta2 = syncScheduleSidecar(customCfg, tmpDir)
+    const raw2 = JSON.parse(fs.readFileSync(meta2.sidecarPath, 'utf8'))
+    assert.equal(raw2.args[1], 'agentapi')
+    assert.equal(raw2.args[2], 'new-conversation')
+    assert.equal(raw2.args[3], '--model=pro')
+    assert.equal(raw2.args[4], '--')
+    assert.deepEqual(raw2.workspace_uris, ['file:///D:/music/notes'])
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
@@ -195,4 +221,159 @@ test('parseCacheLimit, cacheLimit trimming (0 / 10 / -1), and paginated sync wor
   assert.deepEqual(pages, [1, 2, 3])
   assert.equal(allRes.albums.length, 120)
   assert.equal(allRes.partialWarning, null)
+})
+
+test('sanitizeConfig migrates legacy single mention into targets/selectedIds losslessly', () => {
+  const cfg = sanitizeConfig({
+    mention: {
+      enabled: true,
+      name: '@乐迷示例',
+      uid: 'demoEuin001',
+      position: 'prefix',
+      taste: {
+        like: ['后摇', 'City Pop'],
+        artists: ['落日飞车'],
+        dislike: ['电音串烧'],
+        recommendMode: 'revisit_fav',
+        cacheLimit: 200,
+        favAlbumTotal: 396,
+        favAlbumsSample: [{ id: 101, mid: 'm101', name: 'Jinji Kikko', singer: 'Sunset Rollercoaster' }],
+        syncedAt: '2026-12-28T10:00:00.000Z',
+      },
+    },
+  })
+  assert.equal(cfg.mention.targets.length, 1)
+  assert.equal(cfg.mention.targets[0].id, 'demoEuin001')
+  assert.equal(cfg.mention.targets[0].name, '乐迷示例')
+  assert.equal(cfg.mention.targets[0].uid, 'demoEuin001')
+  assert.equal(cfg.mention.targets[0].taste.favAlbumTotal, 396)
+  assert.deepEqual(cfg.mention.selectedIds, ['demoEuin001'])
+  assert.equal(cfg.mention.name, '乐迷示例')
+  assert.equal(cfg.mention.uid, 'demoEuin001')
+  assert.equal(cfg.mention.taste.recommendMode, 'revisit_fav')
+})
+
+test('analyzeSharedTaste computes intersection and multi-target prompt accurately', () => {
+  const alice = {
+    id: 'uid_alice',
+    name: '好友A',
+    uid: 'uid_alice',
+    taste: {
+      like: ['City Pop', '后摇', '爵士说唱'],
+      artists: ['落日飞车', 'Nujabes'],
+      dislike: ['DJ串烧'],
+      recommendMode: 'discover_new',
+      favAlbumTotal: 20,
+      favAlbumsSample: [
+        { id: 1, mid: 'm_shared', name: 'Jinji Kikko', singer: '落日飞车 / Sunset Rollercoaster' },
+        { id: 2, mid: 'm_a_only', name: 'Modal Soul', singer: 'Nujabes' },
+      ],
+    },
+  }
+  const bob = {
+    id: 'uid_bob',
+    name: '好友B',
+    uid: 'uid_bob',
+    taste: {
+      like: ['后摇', '氛围电子'],
+      artists: ['草东没有派对'],
+      dislike: ['喊麦', 'DJ串烧'],
+      recommendMode: 'discover_new',
+      favAlbumTotal: 15,
+      favAlbumsSample: [
+        { id: 1, mid: 'm_shared', name: 'Jinji Kikko', singer: '落日飞车' },
+        { id: 3, mid: 'm_b_only', name: '丑奴儿', singer: '草东没有派对' },
+      ],
+    },
+  }
+
+  const shared = analyzeSharedTaste([alice, bob], 'discover_new')
+  assert.equal(shared.memberCount, 2)
+  assert.deepEqual(shared.commonLikes.map((x) => x.tag), ['后摇'])
+  assert.deepEqual(shared.commonArtists.map((x) => x.name), ['落日飞车'])
+  assert.equal(shared.commonAlbums.length, 1)
+  assert.equal(shared.commonAlbums[0].mid, 'm_shared')
+  assert.deepEqual(shared.sharedDislike, ['DJ串烧', '喊麦'])
+  assert.equal(shared.totalFavSum, 35)
+  assert.deepEqual(shared.effectiveTaste.like, ['后摇'])
+
+  const cfg = sanitizeConfig({
+    mention: {
+      enabled: true,
+      position: 'prefix',
+      targets: [alice, bob],
+      selectedIds: ['uid_alice', 'uid_bob'],
+    },
+    schedule: { enabled: true, times: ['21:30'], mode: 'discover_new', action: 'discover_and_comment' },
+  })
+  assert.equal(cfg.mention.name, '好友A，好友B')
+  assert.equal(cfg.mention.uid, 'uid_alice,uid_bob')
+  const summary = computeMentionSummary(cfg.mention)
+  assert.equal(summary.mode, 'multi')
+  assert.equal(summary.selectedCount, 2)
+  assert.equal(summary.shared.commonAlbums.length, 1)
+
+  const prompt = buildSchedulePrompt(cfg, cfg.schedule)
+  assert.match(prompt, /多人（@好友A、@好友B）共同喜好分析/)
+  assert.match(prompt, /共同风格交集：后摇\(2人\)/)
+  assert.match(prompt, /共同常听歌手：落日飞车\(2人\)/)
+  assert.match(prompt, /共同收藏专辑：《Jinji Kikko》/)
+  assert.match(prompt, /合并避雷：DJ串烧 \/ 喊麦/)
+  assert.match(prompt, /避开多方已收藏/)
+})
+
+test('readConfig auto-migrates legacy on-disk mention without targets field', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqm-read-legacy-'))
+  try {
+    const file = path.join(dir, 'config.json')
+    fs.writeFileSync(file, JSON.stringify({
+      mention: {
+        enabled: true,
+        name: '老友',
+        uid: 'euinOld',
+        position: 'prefix',
+        taste: { favAlbumTotal: 88, like: ['民谣'] },
+      },
+    }), 'utf8')
+    const loaded = readConfig(file)
+    assert.equal(loaded.mention.targets.length, 1)
+    assert.equal(loaded.mention.targets[0].id, 'euinOld')
+    assert.equal(loaded.mention.targets[0].taste.favAlbumTotal, 88)
+    assert.deepEqual(loaded.mention.selectedIds, ['euinOld'])
+    assert.equal(computeMentionSummary(loaded.mention).mode, 'single')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('readPersona, writePersona, and buildSchedulePrompt inject persona instructions', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqm-persona-test-'))
+  try {
+    const file = path.join(dir, 'persona.md')
+    assert.equal(readPersona(file), '')
+    writePersona('高冷克制，评论结尾加专属标签 — TEST', file)
+    const loaded = readPersona(file)
+    assert.equal(loaded, '高冷克制，评论结尾加专属标签 — TEST')
+
+    const cfg = sanitizeConfig({ schedule: { mode: 'digger', action: 'discover_and_comment' } })
+    const promptWithPersona = buildSchedulePrompt(cfg, {}, loaded)
+    assert.match(promptWithPersona, /专属乐评人设/)
+    assert.match(promptWithPersona, /高冷克制，评论结尾加专属标签 — TEST/)
+
+    const promptEmpty = buildSchedulePrompt(cfg, {}, '')
+    assert.doesNotMatch(promptEmpty, /专属乐评人设/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('sanitizeConfig syncs risk.writeDaily and writeHourly upward with comment.dailyLimit', () => {
+  const high = sanitizeConfig({ comment: { dailyLimit: 16 } })
+  assert.equal(high.comment.dailyLimit, 16)
+  assert.equal(high.risk.writeDaily, 16)
+  assert.equal(high.risk.writeHourly, 16)
+
+  const low = sanitizeConfig({ comment: { dailyLimit: 2 } })
+  assert.equal(low.comment.dailyLimit, 2)
+  assert.equal(low.risk.writeDaily, 3)
 })

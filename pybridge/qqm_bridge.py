@@ -12,6 +12,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -47,6 +48,7 @@ from qqmusic_api import (
 from qqmusic_api.models.comment import AddCommentResponse, CommentBizType
 from qqmusic_api.models.login import QR, QRCodeLoginEvents, QRLoginType
 from qqmusic_api.modules.search import SearchType
+from qqmusic_api.modules.singer import AlbumFilterType, OrderType
 
 DEFAULT_DATA_DIR = Path(os.environ.get("QQM_AI_DATA_DIR") or (Path.home() / ".qqmusic-ai"))
 DEFAULT_CRED_FILE = DEFAULT_DATA_DIR / "credentials.json"
@@ -896,6 +898,350 @@ async def cmd_comment_delete(args: argparse.Namespace) -> dict[str, Any]:
     return {"ok": bool(deleted), "cmId": cm_id}
 
 
+_DIGGER_JUNK_RE = re.compile(
+    r"(dj版?|广场舞|串烧|热歌合集|网络热歌|车载(?:音乐|低音炮)?|翻唱合集|抖音(?:最火|热歌)?|伴奏版?|ktv|铃声|助眠白噪音|精选拼盘|remix\s*合集)",
+    re.IGNORECASE,
+)
+_DIGGER_VA_RE = re.compile(r"^(various artists|群星|华语群星|欧美群星|网络歌手)$", re.IGNORECASE)
+_FATAL_ERRORS = (
+    RatelimitedError,
+    LoginRateLimitError,
+    LoginAccountRestrictedError,
+    CredentialExpiredError,
+    CredentialInvalidError,
+    CredentialRefreshError,
+    LoginAuthExpiredError,
+)
+
+
+def _normalize_brief_album(alb: Any, fallback_singer: str = "") -> dict[str, Any]:
+    d = alb.model_dump() if hasattr(alb, "model_dump") else (alb if isinstance(alb, dict) else {})
+    mid = str(d.get("mid") or "")
+    singer = str(d.get("singer_name") or "") or _singers_text(d.get("singer_list") or d.get("singer")) or fallback_singer
+    return {
+        "kind": "album",
+        "id": int(d.get("id") or 0),
+        "mid": mid,
+        "name": str(d.get("name") or d.get("title") or ""),
+        "subtitle": str(d.get("subtitle") or ""),
+        "singer": singer,
+        "publicTime": str(d.get("time_public") or ""),
+        "totalSongs": int(d.get("total_num") or 0),
+        "description": str(d.get("description") or d.get("description2") or "")[:300],
+        "h5Url": _h5_url("album", mid),
+    }
+
+
+async def cmd_singer_similar(args: argparse.Namespace) -> dict[str, Any]:
+    cred = load_credential(Path(args.cred_file))
+    mid = str(args.mid or "").strip()
+    seed_name = str(args.keyword or "").strip()
+    async with Client(credential=cred or Credential()) as client:
+        if not mid:
+            if not seed_name:
+                return {"ok": False, "error": "请提供 --mid 或 --keyword 歌手名"}
+            resp = await client.search.search_by_type(seed_name, search_type=SearchType.SINGER, num=3, page=1, highlight=False)
+            if not resp.singer:
+                return {"ok": False, "error": f"未找到歌手：{seed_name}"}
+            first = _normalize_singer_search(resp.singer[0])
+            mid = first["mid"]
+            seed_name = first["name"]
+        sim_resp = await client.singer.get_similar(mid, number=max(1, min(20, args.num)))
+        singers = [
+            {
+                "id": int(getattr(sg, "id", 0) or 0),
+                "mid": str(getattr(sg, "mid", "") or ""),
+                "name": str(getattr(sg, "name", None) or getattr(sg, "title", "") or ""),
+                "h5Url": _h5_url("singer", str(getattr(sg, "mid", "") or "")),
+            }
+            for sg in (sim_resp.singerlist or [])
+            if getattr(sg, "mid", "")
+        ]
+        return {"ok": True, "seed": {"mid": mid, "name": seed_name}, "items": singers}
+
+
+async def cmd_singer_albums(args: argparse.Namespace) -> dict[str, Any]:
+    mid = str(args.mid or "").strip()
+    if not mid:
+        return {"ok": False, "error": "请提供歌手 --mid"}
+    filt_map = {
+        "studio": AlbumFilterType.STUDIO,
+        "live": AlbumFilterType.LIVE,
+        "ep": AlbumFilterType.EP,
+    }
+    filt = filt_map.get(str(args.filter or "all").lower())
+    cred = load_credential(Path(args.cred_file))
+    async with Client(credential=cred or Credential()) as client:
+        resp = await client.singer.get_album_list(
+            mid,
+            num=max(1, min(30, args.num)),
+            page=max(1, args.page),
+            order=OrderType.HOT,
+            filter_type=filt,
+        )
+        items = [_normalize_brief_album(a) for a in (resp.album_list or [])]
+        return {"ok": True, "singerMid": mid, "total": int(resp.total or len(items)), "items": items}
+
+
+async def cmd_digger_scan(args: argparse.Namespace) -> dict[str, Any]:
+    seeds = [s.strip() for s in str(args.seeds or "").split(",") if s.strip()][:4]
+    artist_seeds = [s.strip() for s in str(args.artists or "").split(",") if s.strip()][:2]
+    if not seeds and not artist_seeds:
+        seeds = ["Post-Rock", "Shoegaze"]
+
+    exclude_ids = {int(x) for x in str(args.exclude_ids or "").split(",") if x.strip().isdigit()}
+    limit = max(2, min(10, int(args.limit or 6)))
+    deep_page = max(1, min(10, int(args.page or 2)))
+    min_cm = max(0, int(args.min_comments or 3))
+    max_cm = max(10, int(args.max_comments or 800))
+    min_tracks = max(1, int(args.min_tracks or 4))
+
+    cred = load_credential(Path(args.cred_file))
+    raw_pool: list[dict[str, Any]] = []
+    similar_artists_used: list[str] = []
+    searched_seeds: list[str] = []
+
+    async with Client(credential=cred or Credential()) as client:
+        # 1) Branch A: Expand from 1st seed artist via get_similar -> up to 2 similar indie artists
+        for artist_kw in artist_seeds[:1]:
+            try:
+                sr = await client.search.search_by_type(artist_kw, search_type=SearchType.SINGER, num=2, page=1, highlight=False)
+                if not sr.singer:
+                    continue
+                seed_sg = _normalize_singer_search(sr.singer[0])
+                if not seed_sg["mid"]:
+                    continue
+                sim = await client.singer.get_similar(seed_sg["mid"], number=5)
+                for sg in (sim.singerlist or [])[:2]:
+                    sg_mid = str(getattr(sg, "mid", "") or "")
+                    sg_name = str(getattr(sg, "name", None) or getattr(sg, "title", "") or "")
+                    if not sg_mid or sg_mid == seed_sg["mid"]:
+                        continue
+                    similar_artists_used.append(sg_name or sg_mid)
+                    al_resp = await client.singer.get_album_list(sg_mid, num=6, page=1, order=OrderType.HOT, filter_type=AlbumFilterType.STUDIO)
+                    briefs = al_resp.album_list or []
+                    if not briefs:
+                        al_resp = await client.singer.get_album_list(sg_mid, num=6, page=1, order=OrderType.HOT)
+                        briefs = al_resp.album_list or []
+                    for ab in briefs[:4]:
+                        item = _normalize_brief_album(ab, fallback_singer=sg_name)
+                        item["source"] = "similar_artist"
+                        item["seedRef"] = f"{artist_kw}->{sg_name}"
+                        raw_pool.append(item)
+                    await asyncio.sleep(0.08)
+            except _FATAL_ERRORS:
+                raise
+            except Exception:
+                continue
+
+        # 2) Branch B: Curated niche songlist crate-digging (1 playlist per seed -> rich real albums)
+        for seed in seeds[:2]:
+            searched_seeds.append(seed)
+            try:
+                ps = await client.search.search_by_type(seed, search_type=SearchType.SONGLIST, num=8, page=1, highlight=False)
+                pls = [
+                    _normalize_songlist_search(p)
+                    for p in (ps.songlist or [])
+                    if int(getattr(p, "songnum", 0) or 0) >= 8
+                ]
+                pls.sort(key=lambda p: (0 if 500 <= p.get("listenNum", 0) <= 800000 else 1, -p.get("songNum", 0)))
+                for pl in pls[:1]:
+                    pid = int(pl.get("id") or 0)
+                    if pid <= 0:
+                        continue
+                    pl_title = re.sub(r"</?em>", "", str(pl.get("name") or "")).strip()
+                    det_pl = await client.songlist.get_detail(pid)
+                    pl_albums_seen: set[int] = set()
+                    for tr in (det_pl.songs or []):
+                        al = getattr(tr, "album", None)
+                        aid = int(getattr(al, "id", 0) or 0) if al else 0
+                        amid = str(getattr(al, "mid", "") or "") if al else ""
+                        aname = str(getattr(al, "name", None) or getattr(al, "title", "") or "") if al else ""
+                        if aid <= 0 or not aname or aid in pl_albums_seen:
+                            continue
+                        pl_albums_seen.add(aid)
+                        singer_txt = _singers_text(getattr(tr, "singer", None))
+                        raw_pool.append({
+                            "kind": "album",
+                            "id": aid,
+                            "mid": amid,
+                            "name": aname,
+                            "subtitle": "",
+                            "singer": singer_txt,
+                            "publicTime": str(getattr(tr, "time_public", "") or ""),
+                            "description": f"出自冷门歌单《{pl_title}》" if pl_title else "",
+                            "h5Url": _h5_url("album", amid),
+                            "source": "curated_songlist",
+                            "seedRef": f"{seed}·歌单《{pl_title[:24]}》" if pl_title else seed,
+                        })
+                        if len(pl_albums_seen) >= 10:
+                            break
+                    await asyncio.sleep(0.08)
+            except _FATAL_ERRORS:
+                raise
+            except Exception:
+                continue
+
+        # 3) Branch C: Only fall back to deep-page album search if Branches A+B gathered fewer than 10 candidates
+        if len(raw_pool) < 10:
+            for seed in seeds[:2]:
+                try:
+                    sr = await client.search.search_by_type(seed, search_type=SearchType.ALBUM, num=10, page=deep_page, highlight=False)
+                    for ab in list(sr.album or [])[:8]:
+                        item = _normalize_album_search(ab)
+                        item["source"] = "deep_page"
+                        item["seedRef"] = seed
+                        raw_pool.append(item)
+                    await asyncio.sleep(0.08)
+                except _FATAL_ERRORS:
+                    raise
+                except Exception:
+                    continue
+
+        # Deduplicate and cheap pre-filter before enrichment calls
+        seen_ids: set[str] = set()
+        shortlist: list[dict[str, Any]] = []
+        pre_skipped_junk = 0
+        for item in raw_pool:
+            aid = int(item.get("id") or 0)
+            amid = str(item.get("mid") or "").strip().lower()
+            key = amid or (str(aid) if aid else "")
+            if not key or key in seen_ids:
+                continue
+            seen_ids.add(key)
+            if aid and aid in exclude_ids:
+                pre_skipped_junk += 1
+                continue
+            singer_txt = str(item.get("singer") or "").strip()
+            hay = " ".join(str(item.get(k) or "") for k in ("name", "subtitle", "description"))
+            if _DIGGER_VA_RE.match(singer_txt) or _DIGGER_JUNK_RE.search(hay):
+                pre_skipped_junk += 1
+                continue
+            pre_tracks = int(item.get("totalSongs") or 0)
+            if pre_tracks > 0 and pre_tracks < min_tracks:
+                pre_skipped_junk += 1
+                continue
+            shortlist.append(item)
+
+        # Interleave similar_artist, curated_songlist & deep_page so high-yield indie sources lead
+        by_sim = [x for x in shortlist if x.get("source") == "similar_artist"]
+        by_pl = [x for x in shortlist if x.get("source") == "curated_songlist"]
+        by_deep = [x for x in shortlist if x.get("source") not in ("similar_artist", "curated_songlist")]
+        ordered: list[dict[str, Any]] = []
+        for idx in range(max(len(by_sim), len(by_pl), len(by_deep))):
+            if idx < len(by_sim):
+                ordered.append(by_sim[idx])
+            if idx < len(by_pl):
+                ordered.append(by_pl[idx])
+            if idx < len(by_deep):
+                ordered.append(by_deep[idx])
+
+        # 4) Quantitative niche & quality check (bounded pool for fast response)
+        candidates: list[dict[str, Any]] = []
+        inspect_pool = list(ordered[: max(limit * 2, 12)])
+        stats = {"tooMainstream": 0, "tooFewComments": 0, "tooFewTracks": 0, "preSkipped": pre_skipped_junk}
+
+        async def _inspect_batch(batch: list[dict[str, Any]]) -> None:
+            for item in batch:
+                if len(candidates) >= limit:
+                    break
+                aid = int(item.get("id") or 0)
+                if aid <= 0:
+                    continue
+                try:
+                    cnt_resp = await client.comment.get_comment_count(biz_id=aid, biz_type=CommentBizType.ALBUM)
+                    cm_count = int(getattr(cnt_resp, "count", 0) or 0)
+                    if cm_count > max_cm:
+                        stats["tooMainstream"] += 1
+                        continue
+                    if cm_count < min_cm:
+                        stats["tooFewComments"] += 1
+                        continue
+
+                    det = await client.album.get_detail(aid)
+                    songs_resp = await client.album.get_song(aid, num=20, page=1)
+                    total_songs = int(getattr(songs_resp, "total_num", 0) or len(getattr(songs_resp, "song_list", []) or []))
+                    if total_songs < min_tracks:
+                        stats["tooFewTracks"] += 1
+                        continue
+
+                    alb = det.album
+                    hot_sample: list[dict[str, Any]] = []
+                    max_praise = 0
+                    try:
+                        hresp = await client.comment.get_hot_comments(biz_id=aid, page_num=1, page_size=3, biz_type=CommentBizType.ALBUM)
+                        hot_sample = [_normalize_comment(c) for c in (hresp.comments or [])[:3]]
+                        max_praise = max((int(c.get("praiseNum") or 0) for c in hot_sample), default=0)
+                    except Exception:
+                        pass
+
+                    candidates.append({
+                        **item,
+                        "id": int(alb.id or aid),
+                        "mid": str(alb.mid or item.get("mid") or ""),
+                        "name": str(alb.name or alb.title or item.get("name") or ""),
+                        "subtitle": str(alb.subtitle or item.get("subtitle") or ""),
+                        "singer": _singers_text(det.singers) or item.get("singer") or "",
+                        "company": str(getattr(det.company, "name", "") or ""),
+                        "genre": str(alb.genre or ""),
+                        "language": str(alb.language or ""),
+                        "publicTime": str(alb.time_public or item.get("publicTime") or ""),
+                        "desc": str(alb.desc or "")[:800],
+                        "totalSongs": total_songs,
+                        "commentCount": cm_count,
+                        "hotCommentMaxPraise": max_praise,
+                        "hotCommentsSample": hot_sample,
+                        "tracksPreview": [str(getattr(s, "name", None) or getattr(s, "title", "") or "") for s in (songs_resp.song_list or [])[:8]],
+                        "h5Url": _h5_url("album", str(alb.mid or item.get("mid") or "")),
+                    })
+                    await asyncio.sleep(0.15)
+                except _FATAL_ERRORS:
+                    raise
+                except Exception:
+                    continue
+
+        await _inspect_batch(inspect_pool)
+
+        # If deep page returned too few active albums (common for narrow tags like "Slowcore"), check page 1 tail (skipping top 3 hits)
+        if not candidates and deep_page > 1 and seeds:
+            fallback_batch: list[dict[str, Any]] = []
+            for seed in seeds[:2]:
+                try:
+                    sr1 = await client.search.search_by_type(seed, search_type=SearchType.ALBUM, num=15, page=1, highlight=False)
+                    for ab in list(sr1.album or [])[3:]:
+                        item = _normalize_album_search(ab)
+                        amid = str(item.get("mid") or "").strip().lower()
+                        aid = int(item.get("id") or 0)
+                        key = amid or (str(aid) if aid else "")
+                        if not key or key in seen_ids or (aid and aid in exclude_ids):
+                            continue
+                        seen_ids.add(key)
+                        singer_txt = str(item.get("singer") or "").strip()
+                        hay = " ".join(str(item.get(k) or "") for k in ("name", "subtitle", "description"))
+                        if _DIGGER_VA_RE.match(singer_txt) or _DIGGER_JUNK_RE.search(hay):
+                            continue
+                        item["source"] = "deep_page"
+                        item["seedRef"] = seed
+                        fallback_batch.append(item)
+                except _FATAL_ERRORS:
+                    raise
+                except Exception:
+                    continue
+            if fallback_batch:
+                inspect_pool.extend(fallback_batch[:limit])
+                await _inspect_batch(fallback_batch[:limit])
+
+        return {
+            "ok": True,
+            "mode": "digger",
+            "searchedSeeds": searched_seeds,
+            "similarArtistsUsed": list(dict.fromkeys(similar_artists_used)),
+            "scannedCount": len(inspect_pool),
+            "filteredStats": stats,
+            "candidates": candidates,
+        }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Antigravity qqmusic-companion Python bridge")
     p.add_argument("--cred-file", default=str(DEFAULT_CRED_FILE))
@@ -976,6 +1322,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     cd = sub.add_parser("comment-delete")
     cd.add_argument("--cm-id", required=True)
+
+    ss = sub.add_parser("singer-similar")
+    ss.add_argument("--mid", default="")
+    ss.add_argument("--keyword", default="")
+    ss.add_argument("--num", type=int, default=10)
+
+    sa = sub.add_parser("singer-albums")
+    sa.add_argument("--mid", required=True)
+    sa.add_argument("--page", type=int, default=1)
+    sa.add_argument("--num", type=int, default=15)
+    sa.add_argument("--filter", default="all", choices=["all", "studio", "ep", "live"])
+
+    dg = sub.add_parser("digger-scan")
+    dg.add_argument("--seeds", default="")
+    dg.add_argument("--artists", default="")
+    dg.add_argument("--page", type=int, default=2)
+    dg.add_argument("--limit", type=int, default=12)
+    dg.add_argument("--min-comments", type=int, default=3)
+    dg.add_argument("--max-comments", type=int, default=800)
+    dg.add_argument("--min-tracks", type=int, default=4)
+    dg.add_argument("--exclude-ids", default="")
     return p
 
 
@@ -997,6 +1364,9 @@ HANDLERS = {
     "comments": cmd_comments,
     "comment-post": cmd_comment_post,
     "comment-delete": cmd_comment_delete,
+    "singer-similar": cmd_singer_similar,
+    "singer-albums": cmd_singer_albums,
+    "digger-scan": cmd_digger_scan,
 }
 
 

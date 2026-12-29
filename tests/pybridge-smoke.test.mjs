@@ -41,6 +41,9 @@ test('qqm_bridge Credential helpers handle snake_case fields and callable method
       'acc = qb.safe_account(c, name="测试用户")',
       'assert acc["musicid"] == 12345 and acc["loginType"] == 2 and acc["encryptUin"] == "euin_demo"',
       'assert acc["isValid"] is True and acc["isExpired"] is False',
+      'parser = qb.build_parser()',
+      'parsed = [parser.parse_args([subcmd, *extra]).cmd for subcmd, extra in [("digger-scan", ["--seeds", "Post-Rock"]), ("singer-similar", ["--keyword", "Mono"]), ("singer-albums", ["--mid", "m1"])]]',
+      'assert parsed == ["digger-scan", "singer-similar", "singer-albums"]',
       'print(json.dumps({"ok": True}))',
     ].join('; '),
   ], { encoding: 'utf8', timeout: 15_000 })

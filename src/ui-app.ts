@@ -5,17 +5,72 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 type TabId = "overview" | "discover" | "diary" | "schedule" | "login" | "settings";
+type RecommendMode = "discover_new" | "revisit_fav" | "digger";
+
+function normalizeMode(raw: any): RecommendMode {
+  if (raw === "revisit_fav" || raw === "digger") return raw;
+  return "discover_new";
+}
+
+function getModeLabel(mode: RecommendMode): string {
+  if (mode === "revisit_fav") return "重温收藏专辑";
+  if (mode === "digger") return "Digger 淘碟";
+  return "推荐新专辑";
+}
+
+function getModeTitleText(mode: RecommendMode): string {
+  if (mode === "revisit_fav") return "QQ音乐重温收藏专辑";
+  if (mode === "digger") return "QQ音乐 Digger 淘碟";
+  return "QQ音乐推荐新专辑";
+}
 
 interface MentionTaste {
   like: string[];
   artists: string[];
   dislike: string[];
   notes: string;
-  recommendMode: "discover_new" | "revisit_fav";
+  recommendMode: RecommendMode;
   cacheLimit: number;
   favAlbumTotal: number;
   favAlbumsSample: Array<{ id: number; mid: string; name: string; singer: string }>;
   syncedAt: string;
+}
+
+interface MentionTarget {
+  id: string;
+  name: string;
+  uid: string;
+  taste?: MentionTaste;
+}
+
+interface MentionSummary {
+  enabled: boolean;
+  mode: "none" | "single" | "multi";
+  targetCount: number;
+  selectedCount: number;
+  selectedTargets: Array<{
+    id: string;
+    name: string;
+    uid: string;
+    favAlbumTotal: number;
+    sampleCount: number;
+    like: string[];
+    artists: string[];
+    dislike: string[];
+    syncedAt: string;
+  }>;
+  shared: {
+    memberCount: number;
+    memberNames: string[];
+    commonLikes: Array<{ tag: string; count: number; memberNames: string[] }>;
+    unionLikes: string[];
+    commonArtists: Array<{ name: string; count: number; albumHits: number; memberNames: string[] }>;
+    commonAlbums: Array<{ id: number; mid: string; name: string; singer: string; count: number; memberNames: string[] }>;
+    sharedDislike: string[];
+    totalFavSum: number;
+    unionSampleCount: number;
+    summaryText: string;
+  } | null;
 }
 
 interface ScheduleConfig {
@@ -23,7 +78,7 @@ interface ScheduleConfig {
   timezone: string;
   times: string[];
   days: number[];
-  mode: "discover_new" | "revisit_fav";
+  mode: RecommendMode;
   action: "discover_and_diary" | "discover_and_comment";
   useMentionTaste: boolean;
   customNote: string;
@@ -43,6 +98,14 @@ interface ScheduleMeta {
   promptPreview: string;
 }
 
+interface TriggerConfig {
+  targetMode: "current" | "auto_new" | "workspace_new";
+  projectId: string;
+  workspaceUri: string;
+  reuseConversation: boolean;
+  model: "flash" | "pro" | "flash_lite";
+}
+
 interface StateSnapshot {
   version: string;
   configPath: string;
@@ -51,11 +114,22 @@ interface StateSnapshot {
     self?: { musicid: number; name: string; encryptUin: string; loginType: number };
     preferences: { like: string[]; artists: string[]; dislike: string[]; preferKind: "album" | "song" };
     comment: { enabled: boolean; mode: "direct"; dailyLimit: number; dedupDays: number };
-    mention?: { enabled: boolean; name: string; uid: string; position: "prefix" | "suffix"; taste?: MentionTaste };
+    mention?: {
+      enabled: boolean;
+      name: string;
+      uid: string;
+      position: "prefix" | "suffix";
+      targets?: MentionTarget[];
+      selectedIds?: string[];
+      taste?: MentionTaste;
+    };
     schedule?: ScheduleConfig;
+    trigger?: TriggerConfig;
     risk: { minGapMs: number; readHourly: number; readDaily: number; writeHourly: number; writeDaily: number; writeGapSec: number };
   };
+  mentionSummary?: MentionSummary;
   scheduleMeta?: ScheduleMeta;
+  canCreateConversation?: boolean;
   account: { musicid: number; name: string; encryptUin: string; loginType: number };
   credentials: { present: boolean; hasKey: boolean; musicid: number; expired: boolean };
   traffic: {
@@ -121,6 +195,13 @@ let scheduleDraft: ScheduleConfig | null = null;
 let scheduleWatchTimer: number | null = null;
 let expandMentionAlbums = false;
 let mentionCacheLimitDraft: number | null = null;
+let editingMentionTargetId: string | null = null;
+let mentionFormNameDraft = "";
+let mentionFormUidDraft = "";
+let activeTasteTargetId: string | null = null;
+let lastFallbackPrompt = "";
+let triggerDraft: TriggerConfig | null = null;
+let workspaceListCache: Array<{ projectId: string; latestTitle: string; count: number }> | null = null;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -223,53 +304,220 @@ function eventLabel(kind: string) {
     "mention-taste-synced": "同步 @ 对象喜好",
     "schedule-saved": "同步定时触发",
     "schedule-triggered": "定时自动触发",
+    "manual-triggered": "手动触发逛歌",
   };
   return map[kind] || kind;
 }
 
-async function askAgent(prompt: string) {
-  if (!canSendMessage) {
-    showToast("请在对话侧边栏打开以直接向 AI 发送指令", "info");
-    return;
-  }
+async function copyTextSafe(text: string): Promise<boolean> {
   try {
-    await app.sendMessage({ role: "user", content: [{ type: "text", text: prompt }] });
-    showToast("已发送到当前对话", "ok");
-  } catch (e: any) {
-    showToast("发送失败：" + (e?.message || e), "err");
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
   }
+}
+
+function ensureTriggerDraft(cfg: StateSnapshot["config"]): TriggerConfig {
+  if (triggerDraft) return triggerDraft;
+  const t = cfg.trigger;
+  triggerDraft = {
+    targetMode: t?.targetMode === "current" || t?.targetMode === "workspace_new" ? t.targetMode : "auto_new",
+    projectId: t?.projectId || "",
+    workspaceUri: t?.workspaceUri || "",
+    reuseConversation: t?.reuseConversation !== false,
+    model: t?.model === "pro" || t?.model === "flash_lite" ? t.model : "flash",
+  };
+  return triggerDraft;
+}
+
+async function sendNewViaHost(prompt: string): Promise<boolean> {
+  if (!canSendMessage) return false;
+  try {
+    await (app as any).sendMessage({
+      role: "user",
+      content: [{ type: "text", text: prompt }],
+      _meta: { "com.google.antigravity/message": { target: "new" } },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function askAgent(prompt: string, title = "QQ音乐逛歌与留评") {
+  const trig = state?.config?.trigger || {
+    targetMode: "auto_new",
+    projectId: "",
+    workspaceUri: "",
+    reuseConversation: true,
+    model: "flash",
+  };
+  const mode = trig.targetMode || "auto_new";
+
+  if (mode === "current" && canSendMessage) {
+    try {
+      await app.sendMessage({ role: "user", content: [{ type: "text", text: prompt }] });
+      lastFallbackPrompt = "";
+      showToast("已发送到当前对话", "ok");
+      return;
+    } catch (e: any) {
+      showToast("发送到当前对话失败：" + (e?.message || e), "err");
+      return;
+    }
+  }
+
+  if (mode === "auto_new" && canSendMessage) {
+    const ok = await sendNewViaHost(prompt);
+    if (ok) {
+      lastFallbackPrompt = "";
+      showToast("已在当前工作空间自动开启新对话执行", "ok");
+      await refreshState(true);
+      return;
+    }
+  }
+
+  try {
+    const res = await callTool<any>("app_trigger_agent_run", {
+      prompt,
+      title,
+      projectId: mode === "workspace_new" ? (trig.projectId || "") : "",
+      model: trig.model || "flash",
+    });
+    if (res?.ok) {
+      lastFallbackPrompt = "";
+      const where = res.projectId ? `（项目 ${String(res.projectId).slice(0, 8)}）` : "";
+      showToast(`已开启新对话并开始执行${where}`, "ok");
+      await refreshState(true);
+      return;
+    }
+    if (canSendMessage) {
+      const ok = await sendNewViaHost(prompt);
+      if (ok) {
+        lastFallbackPrompt = "";
+        showToast("已降级为当前工作空间自动开启新对话执行", "ok");
+        return;
+      }
+    }
+    if (res?.fallbackCopy) {
+      lastFallbackPrompt = prompt;
+      const copied = await copyTextSafe(prompt);
+      showToast(
+        copied
+          ? "已复制指令到剪贴板，请在对话中粘贴发送"
+          : "无法自动新建对话，请点击下方复制指令",
+        "info",
+      );
+      render();
+      return;
+    }
+    showToast(res?.error || "触发失败", "err");
+  } catch (e: any) {
+    lastFallbackPrompt = prompt;
+    const copied = await copyTextSafe(prompt);
+    showToast(
+      copied
+        ? "已复制指令到剪贴板，请在对话中粘贴发送"
+        : `触发失败：${e?.message || e}`,
+      copied ? "info" : "err",
+    );
+    render();
+  }
+}
+
+function getSelectedTargets(cfg: StateSnapshot["config"]): MentionTarget[] {
+  const targets = Array.isArray(cfg.mention?.targets) ? cfg.mention!.targets! : [];
+  const selectedIds = Array.isArray(cfg.mention?.selectedIds) ? cfg.mention!.selectedIds! : [];
+  const byId = new Map(targets.map((t) => [t.id, t]));
+  const selected = selectedIds.map((id) => byId.get(id)).filter(Boolean) as MentionTarget[];
+  if (selected.length > 0) return selected;
+  const legacyName = (cfg.mention?.name || "").replace(/^@+/, "").trim();
+  if (legacyName || cfg.mention?.uid) {
+    return [{ id: cfg.mention?.uid || legacyName, name: legacyName || cfg.mention?.uid || "", uid: cfg.mention?.uid || "", taste: cfg.mention?.taste }];
+  }
+  return [];
+}
+
+function formatMentionDisplay(cfg: StateSnapshot["config"]): string {
+  const sel = getSelectedTargets(cfg);
+  if (sel.length > 0) return sel.map((t) => `@${t.name}`).join(" ");
+  const raw = (cfg.mention?.name || "").replace(/^@+/, "").trim();
+  return raw ? `@${raw}` : "";
 }
 
 function buildCommentActionClause(cfg: StateSnapshot["config"]): string {
   if (!cfg.comment?.enabled) {
     return "（当前已关闭评论功能，只写公开日记即可，不要留评）。";
   }
-  const mentionHint = cfg.mention?.enabled && cfg.mention?.name
-    ? `，并按配置自动附带 @${cfg.mention.name.replace(/^@+/, "")}`
+  const tags = formatMentionDisplay(cfg);
+  const mentionHint = cfg.mention?.enabled && tags
+    ? `，并按配置自动附带 ${tags}`
     : "";
   return `，并直接发表 1 条真诚评论（通过 qqm comment --go，严格遵守每日上限、冷却与风控保护）${mentionHint}。`;
 }
 
-function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: "discover_new" | "revisit_fav"): string {
-  const mode = modeOverride || cfg.mention?.taste?.recommendMode || cfg.schedule?.mode || "discover_new";
-  const mentionName = (cfg.mention?.name || "").replace(/^@+/, "").trim();
+function buildPersonaClause(): string {
+  const p = String(state?.persona || "").trim();
+  if (!p) return "";
+  return `。起草评论与公开日记时必须严格遵循我的【专属乐评人设】（若要求结尾打上专属签名/标签，务必加在评论末尾）：「${p.slice(0, 600)}」`;
+}
+
+function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: RecommendMode): string {
+  const mode = normalizeMode(modeOverride || cfg.mention?.taste?.recommendMode || cfg.schedule?.mode);
+  const selected = getSelectedTargets(cfg);
+  const tagsText = selected.map((t) => `@${t.name}`).join("、");
+  const isMulti = selected.length >= 2;
+  const shared = state?.mentionSummary?.shared;
   const taste = cfg.mention?.taste;
   const tasteBits: string[] = [];
-  if (mentionName && taste) {
+  if (isMulti && shared) {
+    if (shared.commonLikes.length) tasteBits.push(`共同风格：${shared.commonLikes.slice(0, 6).map((x) => `${x.tag}(${x.count}人)`).join(" / ")}`);
+    else if (shared.unionLikes.length) tasteBits.push(`风格并集：${shared.unionLikes.slice(0, 8).join(" / ")}`);
+    if (shared.commonArtists.length) tasteBits.push(`共同常听：${shared.commonArtists.slice(0, 6).map((x) => x.name).join("、")}`);
+    if (shared.commonAlbums.length) tasteBits.push(`共藏专辑：${shared.commonAlbums.slice(0, 4).map((a) => `《${a.name}》`).join("、")}`);
+    if (shared.sharedDislike.length) tasteBits.push(`合并避雷：${shared.sharedDislike.join(" / ")}`);
+  } else if (tagsText && taste) {
     if (taste.like?.length) tasteBits.push(`风格：${taste.like.join(" / ")}`);
     if (taste.artists?.length) tasteBits.push(`常听：${taste.artists.slice(0, 8).join("、")}`);
     if (taste.dislike?.length) tasteBits.push(`避雷：${taste.dislike.join(" / ")}`);
     if (taste.notes) tasteBits.push(`备注：${taste.notes}`);
   }
   const clause = buildCommentActionClause(cfg);
+  const personaClause = buildPersonaClause();
   if (mode === "revisit_fav") {
-    const who = mentionName ? `@${mentionName}` : "目标好友";
+    const who = tagsText || "目标好友";
+    const multiTip = isMulti ? "（优先挑大家共同收藏或共同常听歌手的旧专）" : "";
     const tasteLine = tasteBits.length ? `（参考喜好：${tasteBits.join("；")}）` : "";
-    return `请用 qqmusic-companion 插件检查状态，进入【重温收藏专辑】模式：从已记住的 ${who} 公开收藏专辑${tasteLine}中挑出 2 张值得重温的旧专（必要时可用 qqm user-albums 翻页），读取热评后把重温推荐写入公开日记${clause}`;
+    return `请用 qqmusic-companion 插件检查状态，进入【重温收藏专辑】模式：从已记住的 ${who} 公开收藏专辑${multiTip}${tasteLine}中挑出 2 张值得重温的旧专（必要时可用 qqm user-albums 翻页），读取热评后把重温推荐写入公开日记${clause}${personaClause}`;
+  }
+  if (mode === "digger") {
+    const refLine = tasteBits.length
+      ? (isMulti
+        ? `，结合多人（${tagsText}）共同喜好交集（${tasteBits.join("；")}）`
+        : `，结合 ${tagsText} 的喜好（${tasteBits.join("；")}）`)
+      : "";
+    return `请用 qqmusic-companion 插件检查状态，进入【Digger 淘碟（真小众高质量专辑挖掘）】模式：务必先运行 qqm digger（通过相似独立音乐人裂变与深层分页量化筛碟），按我的口味${refLine}，严格筛选「真正小众且高质量」的专辑（专辑评论数 3~800 条、曲目 ≥ 4 首优先全长专辑、绝不推荐大众爆款/翻唱/DJ拼盘/口水热歌，并避开已收藏与历史日记推荐），挑选 2 张冷门佳作细读曲目、厂牌/流派与乐评，把深度推荐写入公开日记${clause}${personaClause}`;
   }
   const preferText = cfg.preferences?.preferKind === "song" ? "单曲" : "值得整专听的专辑";
-  const refLine = tasteBits.length ? `，并结合 @${mentionName} 的喜好（${tasteBits.join("；")}）避开双方已收藏` : "";
-  return `请用 qqmusic-companion 插件检查状态，进入【推荐新专辑】模式：按我的口味${refLine}，找 2 张${preferText}，读取热评后把推荐写入公开日记${clause}`;
+  const refLine = tasteBits.length
+    ? (isMulti
+      ? `，并结合多人（${tagsText}）共同喜好分析（${tasteBits.join("；")}）避开多方已收藏`
+      : `，并结合 ${tagsText} 的喜好（${tasteBits.join("；")}）避开双方已收藏`)
+    : "";
+  return `请用 qqmusic-companion 插件检查状态，进入【推荐新专辑】模式：按我的口味${refLine}，找 2 张${preferText}，读取热评后把推荐写入公开日记${clause}${personaClause}`;
 }
 
 function ensureScheduleDraft(cfg: StateSnapshot["config"]): ScheduleConfig {
@@ -280,7 +528,7 @@ function ensureScheduleDraft(cfg: StateSnapshot["config"]): ScheduleConfig {
     timezone: s?.timezone || "Asia/Shanghai",
     times: Array.isArray(s?.times) && s!.times.length ? [...s!.times] : ["21:30"],
     days: Array.isArray(s?.days) && s!.days.length ? [...s!.days] : [0, 1, 2, 3, 4, 5, 6],
-    mode: s?.mode === "revisit_fav" ? "revisit_fav" : "discover_new",
+    mode: normalizeMode(s?.mode),
     action: s?.action === "discover_and_diary" ? "discover_and_diary" : "discover_and_comment",
     useMentionTaste: s?.useMentionTaste !== false,
     customNote: s?.customNote || "",
@@ -332,7 +580,7 @@ function computeNextTrigger(sched: ScheduleConfig): string {
 function startScheduleWatcher() {
   if (scheduleWatchTimer !== null) return;
   scheduleWatchTimer = window.setInterval(async () => {
-    if (!state?.config?.schedule?.enabled || !canSendMessage) return;
+    if (!state?.config?.schedule?.enabled || !(canSendMessage || state?.canCreateConversation)) return;
     const sched = state.config.schedule;
     const now = new Date();
     const dow = now.getDay();
@@ -372,6 +620,7 @@ async function saveConfigPatch(patch: Record<string, any>, message = "设置已�
     const res = await callTool<any>("app_save_config", { config: patch });
     if (res.ok && state) {
       state.config = res.config;
+      if (res.mentionSummary) state.mentionSummary = res.mentionSummary;
       if (res.scheduleMeta) state.scheduleMeta = res.scheduleMeta;
       showToast(res.warn ? `${message}（${res.warn}）` : message, res.warn ? "info" : "ok");
       render();
@@ -426,8 +675,19 @@ function renderOverview(container: HTMLElement) {
 
   container.appendChild(
     el("div", { class: "stats" },
-      el("div", { class: "stat" },
-        el("div", { class: "stat-k", text: "今日评论 / 上限" }),
+      el("div", {
+        class: "stat",
+        style: "cursor:pointer",
+        title: "点击前往系统设置调整每日评论上限",
+        onclick: () => {
+          switchTab("settings");
+          window.setTimeout(() => {
+            document.getElementById("quotaCard")?.scrollIntoView({ behavior: "smooth", block: "center" });
+            (document.getElementById("dailyLimitInput") as HTMLInputElement | null)?.focus();
+          }, 50);
+        },
+      },
+        el("div", { class: "stat-k", text: "今日评论 / 上限 ↗" }),
         el("div", { class: "stat-v", text: `${quota.commentsToday} / ${config.comment.dailyLimit}` }),
       ),
       el("div", { class: "stat" },
@@ -442,14 +702,17 @@ function renderOverview(container: HTMLElement) {
   );
 
   // Account & Guard card
-  const curMode: "discover_new" | "revisit_fav" =
-    config.mention?.taste?.recommendMode === "revisit_fav" ? "revisit_fav" : "discover_new";
-  const mName = (config.mention?.name || "").replace(/^@+/, "").trim();
+  const curMode: RecommendMode = normalizeMode(config.mention?.taste?.recommendMode);
+  const selTargets = getSelectedTargets(config);
   const favTotal = config.mention?.taste?.favAlbumTotal || 0;
   const schedInfo = state.scheduleMeta
     ? ` · 定时：${state.scheduleMeta.daysLabel} ${state.scheduleMeta.times.join("/")}`
     : "";
-  const tasteInfo = mName && favTotal > 0 ? ` · 已记住 @${mName} ${favTotal} 张收藏` : "";
+  const tasteInfo = selTargets.length >= 2
+    ? ` · 已选多人 ${selTargets.map((t) => `@${t.name}`).join(" ")}（合计 ${favTotal} 张收藏）`
+    : selTargets.length === 1 && favTotal > 0
+      ? ` · 已记住 @${selTargets[0].name} ${favTotal} 张收藏`
+      : "";
 
   container.appendChild(
     el("div", { class: "card" },
@@ -470,38 +733,57 @@ function renderOverview(container: HTMLElement) {
       el("div", { class: "row", style: "padding:4px 0 10px; border-bottom:none" },
         el("div", { class: "row-label", text: "逛歌模式" }),
         el("div", { class: "seg" },
-          el("button", {
-            class: `seg-btn ${curMode === "discover_new" ? "active" : ""}`,
-            text: "推荐新专辑",
-            onclick: () => {
-              if (scheduleDraft) scheduleDraft.mode = "discover_new";
-              return saveConfigPatch(
-                { mention: { taste: { recommendMode: "discover_new" } }, schedule: { mode: "discover_new" } },
-                "已切换为「推荐新专辑」模式",
-              );
-            },
-          }),
-          el("button", {
-            class: `seg-btn ${curMode === "revisit_fav" ? "active" : ""}`,
-            text: "重温收藏专辑",
-            onclick: () => {
-              if (scheduleDraft) scheduleDraft.mode = "revisit_fav";
-              return saveConfigPatch(
-                { mention: { taste: { recommendMode: "revisit_fav" } }, schedule: { mode: "revisit_fav" } },
-                "已切换为「重温收藏专辑」模式",
-              );
-            },
-          }),
+          ...(
+            [
+              { id: "discover_new", label: "推荐新专辑" },
+              { id: "revisit_fav", label: "重温收藏专辑" },
+              { id: "digger", label: "Digger 淘碟" },
+            ] as const
+          ).map((opt) =>
+            el("button", {
+              class: `seg-btn ${curMode === opt.id ? "active" : ""}`,
+              text: opt.label,
+              onclick: () => {
+                if (scheduleDraft) scheduleDraft.mode = opt.id;
+                return saveConfigPatch(
+                  { mention: { taste: { recommendMode: opt.id } }, schedule: { mode: opt.id } },
+                  `已切换为「${opt.label}」模式`,
+                );
+              },
+            }),
+          ),
+        ),
+      ),
+      el("div", { class: "row", style: "padding:0 0 10px; border-bottom:none" },
+        el("div", { class: "row-label", text: "触发方式" }),
+        el("div", { class: "seg" },
+          ...(
+            [
+              { id: "current", label: "当前对话" },
+              { id: "auto_new", label: "自动开新对话" },
+              { id: "workspace_new", label: "指定工作空间" },
+            ] as const
+          ).map((opt) =>
+            el("button", {
+              class: `seg-btn ${(config.trigger?.targetMode || "auto_new") === opt.id ? "active" : ""}`,
+              text: opt.label,
+              onclick: () => {
+                if (triggerDraft) triggerDraft.targetMode = opt.id;
+                return saveConfigPatch({ trigger: { targetMode: opt.id } }, `触发方式已切为「${opt.label}」`);
+              },
+            }),
+          ),
         ),
       ),
       el("div", { class: "btn-row" },
-        canSendMessage
-          ? el("button", {
-              class: "btn btn-primary",
-              text: curMode === "revisit_fav" ? "重温收藏逛一次" : "推荐新专辑逛一次",
-              onclick: () => askAgent(buildQuickPrompt(config, curMode)),
-            })
-          : null,
+        el("button", {
+          class: "btn btn-primary",
+          text: curMode === "revisit_fav" ? "重温收藏逛一次" : curMode === "digger" ? "Digger 淘一次" : "推荐新专辑逛一次",
+          onclick: () => askAgent(
+            buildQuickPrompt(config, curMode),
+            getModeTitleText(curMode),
+          ),
+        }),
         el("button", {
           class: "btn",
           text: busyKey === "deps" ? "体检中…" : "依赖体检",
@@ -519,6 +801,22 @@ function renderOverview(container: HTMLElement) {
         el("button", { class: "btn", text: "定时触发", onclick: () => switchTab("schedule") }),
         el("button", { class: "btn", text: "写日记", onclick: () => switchTab("diary") }),
       ),
+      lastFallbackPrompt
+        ? el("div", { class: "item", style: "margin-top:10px" },
+            el("div", { class: "row", style: "padding:0 0 6px; border-bottom:none" },
+              el("span", { class: "row-label", text: "指令已备好（可粘贴到任意对话发送，或在对话侧边栏 + 打开直发）" }),
+              el("button", {
+                class: "btn btn-sm",
+                text: "复制指令",
+                onclick: async () => {
+                  const ok = await copyTextSafe(lastFallbackPrompt);
+                  showToast(ok ? "已复制指令" : "复制失败，请手动选中复制", ok ? "ok" : "err");
+                },
+              }),
+            ),
+            el("div", { class: "row-hint", style: "user-select:text; word-break:break-word", text: lastFallbackPrompt }),
+          )
+        : null,
       depsResult
         ? el("div", { class: "item", style: "margin-top:10px" },
             ...depsResult.items.map((it) =>
@@ -556,10 +854,12 @@ function renderOverview(container: HTMLElement) {
   container.appendChild(eventsCard);
 }
 
+let discoverDiggerMeta: any = null;
+
 async function runDiscoverSearch(keyword?: string) {
   const kw = (keyword ?? searchQuery).trim();
   if (!kw) { showToast("请输入搜索关键词", "info"); return; }
-  busyKey = "search"; discoverDetail = null; render();
+  busyKey = "search"; discoverDetail = null; discoverDiggerMeta = null; render();
   try {
     const res = await callTool<any>("app_search", { type: discoverType, keyword: kw, num: 12 });
     if (res.ok) {
@@ -573,7 +873,7 @@ async function runDiscoverSearch(keyword?: string) {
 }
 
 async function runDiscoverRecommend(kind: "guess" | "songlist" | "newsong") {
-  busyKey = "rec"; discoverDetail = null; render();
+  busyKey = "rec"; discoverDetail = null; discoverDiggerMeta = null; render();
   try {
     const res = await callTool<any>("app_recommend", { kind, num: 12 });
     if (res.ok) {
@@ -581,6 +881,31 @@ async function runDiscoverRecommend(kind: "guess" | "songlist" | "newsong") {
       showToast(`已加载推荐（${discoverItems.length} 条）`, "ok");
     } else {
       showToast(res.error || "推荐获取失败", "err");
+    }
+  } catch (e: any) { showToast(e.message, "err"); }
+  busyKey = ""; render();
+}
+
+async function runDiscoverDigger() {
+  busyKey = "digger"; discoverDetail = null; discoverDiggerMeta = null; render();
+  try {
+    const res = await callTool<any>("app_digger_scan", {
+      keyword: searchQuery.trim() || undefined,
+      page: 2,
+      minComments: 3,
+      maxComments: 800,
+      minTracks: 4,
+    });
+    if (res.ok) {
+      discoverItems = res.items || [];
+      discoverDiggerMeta = res;
+      if (discoverItems.length) {
+        showToast(`Digger 淘到 ${discoverItems.length} 张真小众专辑`, "ok");
+      } else {
+        showToast("本次深挖暂未命中符合门槛的专辑，可换个小众风格词再试", "info");
+      }
+    } else {
+      showToast(res.error || "Digger 淘碟失败", "err", res.verifyUrl || "");
     }
   } catch (e: any) { showToast(e.message, "err"); }
   busyKey = ""; render();
@@ -617,9 +942,16 @@ function renderDiscover(container: HTMLElement) {
       }),
     ),
     el("div", { class: "btn-row", style: "margin-top:8px" },
-      el("button", { class: "btn btn-sm", text: "猜你喜欢", disabled: busyKey === "rec", onclick: () => runDiscoverRecommend("guess") }),
-      el("button", { class: "btn btn-sm", text: "推荐歌单", disabled: busyKey === "rec", onclick: () => runDiscoverRecommend("songlist") }),
-      el("button", { class: "btn btn-sm", text: "最新歌曲", disabled: busyKey === "rec", onclick: () => runDiscoverRecommend("newsong") }),
+      el("button", { class: "btn btn-sm", text: "猜你喜欢", disabled: busyKey === "rec" || busyKey === "digger", onclick: () => runDiscoverRecommend("guess") }),
+      el("button", { class: "btn btn-sm", text: "推荐歌单", disabled: busyKey === "rec" || busyKey === "digger", onclick: () => runDiscoverRecommend("songlist") }),
+      el("button", { class: "btn btn-sm", text: "最新歌曲", disabled: busyKey === "rec" || busyKey === "digger", onclick: () => runDiscoverRecommend("newsong") }),
+      el("button", {
+        class: "btn btn-sm",
+        text: busyKey === "digger" ? "Digger 淘碟中…" : "Digger 淘碟",
+        disabled: busyKey === "rec" || busyKey === "digger",
+        title: "结合个人与 @ 好友风格，跳过大众榜单定量筛选评论 3~800 条的真小众高质量专辑",
+        onclick: () => runDiscoverDigger(),
+      }),
     ),
   );
   container.appendChild(bar);
@@ -691,13 +1023,14 @@ function renderDiscover(container: HTMLElement) {
                 onclick: () => {
                   const cfg = state?.config;
                   const target = `${isAlbum ? "专辑" : "单曲"}《${meta.name}》（${meta.singer}，bizId=${meta.id}，mid=${meta.mid}）`;
-                  const mentionHint = cfg?.mention?.enabled && cfg?.mention?.name
-                    ? `，并按配置自动附带 @${cfg.mention.name.replace(/^@+/, "")}`
+                  const tags = cfg ? formatMentionDisplay(cfg) : "";
+                  const mentionHint = cfg?.mention?.enabled && tags
+                    ? `，并按配置自动附带 ${tags}`
                     : "";
                   const action = cfg?.comment?.enabled === false
                     ? "写一段推荐摘要写入公开日记（当前已关闭评论，不要发表）"
                     : `通过 qqm comment --go 直接发表 1 条真诚不浮夸的评论${mentionHint}`;
-                  return askAgent(`请帮我基于${target}的热评和特色，${action}。`);
+                  return askAgent(`请帮我基于${target}的热评和特色，${action}${buildPersonaClause()}。`);
                 },
               })
             : null,
@@ -729,24 +1062,45 @@ function renderDiscover(container: HTMLElement) {
 
   const listCard = el("div", { class: "card" },
     el("div", { class: "card-head" },
-      el("div", { class: "card-title", text: `结果（${discoverItems.length}）` }),
+      el("div", { class: "card-title", text: discoverDiggerMeta ? `Digger 真小众矿脉（${discoverItems.length}）` : `结果（${discoverItems.length}）` }),
     ),
+    discoverDiggerMeta
+      ? el("div", {
+          class: "pill-row",
+          text: `种子：${(discoverDiggerMeta.seedsUsed?.styleSeeds || []).slice(0, 4).join(" / ") || "独立挖掘"}${discoverDiggerMeta.similarArtistsUsed?.length ? ` · 相似关联：${discoverDiggerMeta.similarArtistsUsed.slice(0, 3).join("、")}` : ""} · 已过滤大众热门 ${(discoverDiggerMeta.bridgeStats?.tooMainstream || 0) + (discoverDiggerMeta.stats?.tooMainstream || 0)} 张`,
+        })
+      : null,
   );
   for (const it of discoverItems) {
     const canInspect = it.kind === "album" || it.kind === "song";
+    const isDiggerPick = typeof it.diggerScore === "number";
+    const diggerBadge = isDiggerPick
+      ? `${it.diggerTier || "小众"} · 评分 ${it.diggerScore}`
+      : (it.kind === "album" ? "专辑" : it.kind === "song" ? "单曲" : it.kind === "playlist" ? "歌单" : "歌手");
+    const subParts = [
+      it.singer || "",
+      it.publicTime || "",
+      it.album ? `《${it.album}》` : "",
+      typeof it.commentCount === "number" ? `评论 ${it.commentCount} 条` : "",
+      typeof it.totalSongs === "number" && it.totalSongs > 0 ? `${it.totalSongs} 曲` : "",
+      it.company || it.genre || "",
+    ].filter(Boolean);
     listCard.appendChild(
       el("div", { class: "item" },
         el("div", { class: "item-top" },
           el("div", null,
             el("span", { class: "item-title", text: it.name || "" }),
-            el("span", { class: "tag", text: it.kind === "album" ? "专辑" : it.kind === "song" ? "单曲" : it.kind === "playlist" ? "歌单" : "歌手" }),
+            el("span", { class: "tag", text: diggerBadge }),
           ),
           el("div", { class: "btn-row" },
             canInspect ? el("button", { class: "btn btn-sm", text: "详情 / 热评", onclick: () => loadDiscoverDetail(it) }) : null,
             it.h5Url ? el("button", { class: "link-btn", text: "打开 ↗", onclick: () => openExternal(it.h5Url) }) : null,
           ),
         ),
-        el("div", { class: "item-sub", text: `${it.singer || ""}${it.publicTime ? " · " + it.publicTime : ""}${it.album ? " · 《" + it.album + "》" : ""}` }),
+        el("div", { class: "item-sub", text: subParts.join(" · ") }),
+        Array.isArray(it.diggerReasons) && it.diggerReasons.length
+          ? el("div", { class: "row-hint", style: "margin-top:3px", text: `淘碟依据：${it.diggerReasons.join(" / ")}` })
+          : null,
       ),
     );
   }
@@ -981,50 +1335,56 @@ function renderSettings(container: HTMLElement) {
     );
   }
 
-  // Card 2: @ Mention target configuration
-  if (match("提及 @ 指定人 艾特 好友 mention at 评论 通知")) {
-    const mention = config.mention ?? { enabled: false, name: "", uid: "", position: "prefix" };
+  // Card 2: @ Mention multi-target roster configuration
+  if (match("提及 @ 指定人 艾特 好友 多人 mention at 评论 通知")) {
+    const mention = config.mention ?? { enabled: false, name: "", uid: "", position: "prefix", targets: [], selectedIds: [] };
+    const targets: MentionTarget[] = Array.isArray(mention.targets) ? [...mention.targets] : [];
+    const selectedIds: string[] = Array.isArray(mention.selectedIds) ? [...mention.selectedIds] : [];
+    const selSet = new Set(selectedIds);
+    const selectedTargets = getSelectedTargets(config);
+
     const nameInp = el("input", {
       class: "input",
       style: "width:100%",
-      value: mention.name || "",
-      placeholder: "输入昵称，多个用逗号分隔（如：好友A，好友B）",
+      value: mentionFormNameDraft,
+      placeholder: "好友昵称（例如：乐迷A）",
     });
     const uidInp = el("input", {
       class: "input",
       style: "width:100%",
-      value: mention.uid || "",
-      placeholder: "可选：记录对方 musicid / encryptUin",
+      value: mentionFormUidDraft,
+      placeholder: "对方 encryptUin（触发真 @ 提醒与同步收藏必填）",
     });
-    const posSel = el("select", { class: "select" },
+    nameInp.addEventListener("input", () => { mentionFormNameDraft = nameInp.value; });
+    uidInp.addEventListener("input", () => { mentionFormUidDraft = uidInp.value; });
+
+    const posSel = el("select", {
+      class: "select",
+      onchange: () => saveConfigPatch({
+        mention: {
+          enabled: mention.enabled,
+          position: posSel.value === "suffix" ? "suffix" : "prefix",
+        },
+      }, "已更新 @ 插入位置"),
+    },
       el("option", { value: "prefix", text: "开头：@昵称 正文", selected: mention.position !== "suffix" }),
       el("option", { value: "suffix", text: "末尾：正文 @昵称", selected: mention.position === "suffix" }),
     );
-    const previewEl = el("div", { class: "pill-row" });
-    const updatePreview = () => {
-      const tags = nameInp.value
-        .split(/[,，\s]+/)
-        .map((s) => s.replace(/^@+/, "").trim())
-        .filter(Boolean)
-        .filter((s, idx, arr) => arr.indexOf(s) === idx)
-        .map((s) => `@${s}`);
-      if (!tags.length) {
-        previewEl.textContent = "预览：未填写昵称（启用并填写后会自动拼到评论中）";
-        return;
-      }
-      const tagStr = tags.join(" ");
-      previewEl.textContent = posSel.value === "suffix"
-        ? `预览：这张专辑的编曲太扎实了 ${tagStr}`
-        : `预览：${tagStr} 这张专辑的编曲太扎实了`;
-    };
-    nameInp.addEventListener("input", updatePreview);
-    posSel.addEventListener("change", updatePreview);
-    updatePreview();
+
+    const previewTags = selectedTargets.map((t) => `@${t.name}`);
+    const previewEl = el("div", {
+      class: "pill-row",
+      text: !previewTags.length
+        ? "预览：当前未勾选任何 @ 对象（请从下方列表勾选单人或多人）"
+        : mention.position === "suffix"
+          ? `预览：这张专辑的编曲太扎实了 ${previewTags.join(" ")}`
+          : `预览：${previewTags.join(" ")} 这张专辑的编曲太扎实了`,
+    });
 
     const shareInp = el("input", {
       class: "input",
       style: "flex:1; min-width:0",
-      placeholder: "粘贴 QQ 音乐分享文本或短链（如 https://c6.y.qq.com/...）",
+      placeholder: "粘贴 QQ 音乐主页分享文本或短链（如 https://c6.y.qq.com/...）",
     });
     const shareBtn = el("button", {
       class: "btn btn-sm",
@@ -1040,23 +1400,14 @@ function renderSettings(container: HTMLElement) {
             showToast(res.error || "解析失败", "err");
             return;
           }
-          uidInp.value = res.encryptUin || "";
+          mentionFormUidDraft = res.encryptUin || "";
+          uidInp.value = mentionFormUidDraft;
           if (res.name) {
-            const existing = nameInp.value
-              .split(/[,，\s]+/)
-              .map((s) => s.replace(/^@+/, "").trim())
-              .filter(Boolean);
-            if (!existing.includes(res.name)) {
-              existing.push(res.name);
-              nameInp.value = existing.join("，");
-            }
+            mentionFormNameDraft = res.name;
+            nameInp.value = res.name;
           }
-          updatePreview();
           shareInp.value = "";
-          showToast(
-            `已解析：${res.name || "未获取到昵称"}（${res.encryptUin}），请点击「应用」保存`,
-            "ok",
-          );
+          showToast(`已解析：${res.name || "未获取到昵称"}（${res.encryptUin}），请点击「${editingMentionTargetId ? "保存修改" : "添加并勾选"}」`, "ok");
         } catch (e: any) {
           showToast(`解析失败：${e?.message || e}`, "err");
         } finally {
@@ -1066,54 +1417,201 @@ function renderSettings(container: HTMLElement) {
       },
     });
 
+    const saveTargetForm = async () => {
+      const cleanName = nameInp.value.trim().replace(/^@+/, "");
+      const cleanUid = uidInp.value.trim();
+      if (!cleanName && !cleanUid) {
+        showToast("请至少填写好友昵称或 encryptUin", "info");
+        return;
+      }
+      const nextTargets = [...targets];
+      const nextSel = [...selectedIds];
+      if (editingMentionTargetId) {
+        const idx = nextTargets.findIndex((t) => t.id === editingMentionTargetId);
+        if (idx >= 0) {
+          nextTargets[idx] = { ...nextTargets[idx], name: cleanName || cleanUid, uid: cleanUid };
+        }
+        editingMentionTargetId = null;
+      } else {
+        const existIdx = nextTargets.findIndex((t) => (cleanUid && t.uid === cleanUid) || (cleanName && t.name === cleanName));
+        if (existIdx >= 0) {
+          const cur = nextTargets[existIdx];
+          nextTargets[existIdx] = { ...cur, name: cleanName || cur.name, uid: cleanUid || cur.uid };
+          if (!nextSel.includes(cur.id)) nextSel.push(cur.id);
+        } else {
+          let newId = cleanUid || `name:${cleanName}`;
+          let suf = 2;
+          while (nextTargets.some((t) => t.id === newId)) newId = `${cleanUid || `name:${cleanName}`}_${suf++}`;
+          nextTargets.push({ id: newId, name: cleanName || cleanUid, uid: cleanUid });
+          if (!nextSel.includes(newId)) nextSel.push(newId);
+        }
+      }
+      mentionFormNameDraft = "";
+      mentionFormUidDraft = "";
+      await saveConfigPatch({
+        mention: { enabled: mention.enabled || nextSel.length > 0, targets: nextTargets, selectedIds: nextSel },
+      }, "已保存 @ 好友列表");
+    };
+
+    const rosterEl = targets.length
+      ? el("div", { class: "row-col", style: "gap:6px" },
+          el("div", { style: "display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap" },
+            el("div", { class: "row-label", text: `已保存好友（${targets.length} 位 · 已勾选 ${selectedTargets.length} 位${selectedTargets.length >= 2 ? " · 多人联合模式" : ""}）` }),
+            el("div", { class: "btn-row" },
+              el("button", {
+                class: "btn btn-sm",
+                text: "全选多人",
+                disabled: selectedTargets.length === targets.length,
+                onclick: () => saveConfigPatch({ mention: { targets, selectedIds: targets.map((t) => t.id) } }, `已全选 ${targets.length} 位好友`),
+              }),
+              el("button", {
+                class: "btn btn-sm",
+                text: "清空勾选",
+                disabled: selectedTargets.length === 0,
+                onclick: () => saveConfigPatch({ mention: { targets, selectedIds: [] } }, "已清空 @ 勾选"),
+              }),
+            ),
+          ),
+          ...targets.map((t) => {
+            const isChecked = selSet.has(t.id);
+            const albumCnt = t.taste?.favAlbumTotal || 0;
+            const uidLabel = t.uid ? `${t.uid.slice(0, 12)}${t.uid.length > 12 ? "…" : ""}` : "未填 encryptUin";
+            const subText = `${uidLabel} · ${albumCnt > 0 ? `${albumCnt} 张收藏` : "未同步收藏"}`;
+            const toggleTarget = () => {
+              const nextSel = isChecked
+                ? selectedIds.filter((id) => id !== t.id)
+                : [...selectedIds, t.id];
+              return saveConfigPatch({ mention: { targets, selectedIds: nextSel } }, isChecked ? `已取消勾选 @${t.name}` : `已勾选 @${t.name}`);
+            };
+            return el("div", { class: `target-item ${isChecked ? "active" : ""}` },
+              el("label", { class: "target-left" },
+                el("input", { type: "checkbox", checked: isChecked, onchange: toggleTarget }),
+                el("div", { class: "target-meta" },
+                  el("div", { class: "target-name", text: `@${t.name}` }),
+                  el("div", { class: "target-sub", text: subText }),
+                ),
+              ),
+              el("div", { class: "btn-row", style: "flex-shrink:0" },
+                t.uid
+                  ? el("button", {
+                      class: "btn btn-sm",
+                      text: busyKey === `sync:${t.id}` ? "同步中…" : "同步",
+                      disabled: Boolean(busyKey),
+                      onclick: async () => {
+                        const lim = typeof t.taste?.cacheLimit === "number" ? t.taste.cacheLimit : 30;
+                        busyKey = `sync:${t.id}`; render();
+                        try {
+                          const res = await callTool<any>("app_sync_mention_taste", { targetId: t.id, limit: lim });
+                          if (!res.ok) showToast(res.error || "同步失败", "err");
+                          else {
+                            if (state && res.config) state.config = res.config;
+                            if (state && res.mentionSummary) state.mentionSummary = res.mentionSummary;
+                            if (state && res.scheduleMeta) state.scheduleMeta = res.scheduleMeta;
+                            showToast(`已同步 @${t.name} ${res.total} 张收藏`, "ok");
+                          }
+                        } catch (e: any) {
+                          showToast(`同步失败：${e?.message || e}`, "err");
+                        }
+                        busyKey = ""; render();
+                      },
+                    })
+                  : null,
+                el("button", {
+                  class: "btn btn-sm",
+                  text: "编辑",
+                  onclick: () => {
+                    editingMentionTargetId = t.id;
+                    mentionFormNameDraft = t.name;
+                    mentionFormUidDraft = t.uid;
+                    render();
+                  },
+                }),
+                el("button", {
+                  class: "btn btn-sm btn-danger",
+                  text: "删除",
+                  onclick: () => {
+                    const remain = targets.filter((x) => x.id !== t.id);
+                    const nextSel = selectedIds.filter((id) => id !== t.id);
+                    if (editingMentionTargetId === t.id) {
+                      editingMentionTargetId = null;
+                      mentionFormNameDraft = "";
+                      mentionFormUidDraft = "";
+                    }
+                    return saveConfigPatch({ mention: { targets: remain, selectedIds: nextSel } }, `已删除 @${t.name}`);
+                  },
+                }),
+              ),
+            );
+          }),
+        )
+      : el("div", { class: "row-hint", text: "暂无已保存的 @ 好友，请在下方粘贴分享链接或手动添加。" });
+
+    const selBadgeText = selectedTargets.length >= 2
+      ? `多人 ${selectedTargets.length} 位`
+      : selectedTargets.length === 1
+        ? `单人 @${selectedTargets[0].name}`
+        : "未选择";
+
     container.appendChild(
       el("div", { class: "card" },
         el("div", { class: "card-head" },
-          el("div", { class: "card-title", text: "评论 @ 指定人" }),
-          el("button", {
-            class: "btn btn-sm btn-primary",
-            text: "应用",
-            onclick: () => saveConfigPatch({
-              mention: {
-                enabled: mention.enabled,
-                name: nameInp.value.trim(),
-                uid: uidInp.value.trim(),
-                position: posSel.value === "suffix" ? "suffix" : "prefix",
-              },
-            }, "@指定人设置已保存"),
-          }),
+          el("div", { style: "display:flex; align-items:center; gap:6px" },
+            el("div", { class: "card-title", text: "评论 @ 对象管理" }),
+            el("span", { class: `title-badge ${selectedTargets.length ? "ok" : ""}`, text: selBadgeText }),
+          ),
+          makeSwitch(Boolean(mention.enabled), (v) => saveConfigPatch({
+            mention: { enabled: v },
+          }, v ? "已开启自动 @ 对象" : "已关闭自动 @ 对象")),
         ),
         el("div", { class: "row" },
           el("div", null,
-            el("div", { class: "row-label", text: "评论自动 @ 指定人" }),
-            el("div", { class: "row-hint", text: "开启后起草/发表评论时自动附带 @昵称（已包含则不重复添加）" }),
+            el("div", { class: "row-label", text: "插入位置" }),
+            el("div", { class: "row-hint", text: "支持同时勾选 1 位（单人 @）或多位好友（多人 @）" }),
           ),
-          makeSwitch(Boolean(mention.enabled), (v) => saveConfigPatch({
-            mention: {
-              enabled: v,
-              name: nameInp.value.trim(),
-              uid: uidInp.value.trim(),
-              position: posSel.value === "suffix" ? "suffix" : "prefix",
-            },
-          }, v ? "已开启自动 @ 指定人" : "已关闭自动 @ 指定人")),
+          posSel,
         ),
+        rosterEl,
         el("div", { class: "row-col" },
-          el("div", { class: "row-label", text: "从分享链接提取 encryptUin" }),
+          el("div", { class: "row-label", text: editingMentionTargetId ? "编辑 @ 好友信息" : "添加新的 @ 好友（或从分享链接提取）" }),
           el("div", { style: "display:flex; gap:8px; align-items:center" }, shareInp, shareBtn),
+          nameInp,
+          uidInp,
+          el("div", { class: "btn-row" },
+            el("button", {
+              class: "btn btn-sm btn-primary",
+              text: editingMentionTargetId ? "保存修改" : "添加到列表并勾选",
+              onclick: saveTargetForm,
+            }),
+            editingMentionTargetId
+              ? el("button", {
+                  class: "btn btn-sm",
+                  text: "取消编辑",
+                  onclick: () => {
+                    editingMentionTargetId = null;
+                    mentionFormNameDraft = "";
+                    mentionFormUidDraft = "";
+                    render();
+                  },
+                })
+              : null,
+          ),
         ),
-        el("div", { class: "row" }, el("div", { class: "row-label", text: "插入位置" }), posSel),
-        el("div", { class: "row-col" }, el("div", { class: "row-label", text: "目标昵称" }), nameInp),
-        el("div", { class: "row-col" }, el("div", { class: "row-label", text: "对方 encryptUin（必填以触发真 @ 提醒）" }), uidInp),
         previewEl,
-        el("div", { class: "row-hint", text: "说明：填写对方 encryptUin 后，发表评论会自动附带结构化 AtList（T/S/E/ID）触发蓝字 @ 与提醒；未填 encryptUin 时仅作纯文本 @昵称。" }),
+        el("div", { class: "row-hint", text: "说明：勾选 1 位时按单人喜好推荐并 @；勾选多位时自动生成真 AtList 联合 @，并在下方分析多人的共同喜好与共藏专辑。" }),
       ),
     );
   }
 
-  // Card 2b: Remember @mentioned user taste & dual recommend mode + configurable cache limit (0..all)
-  if (match("记住 喜好 口味 收藏 重温 新专辑 同步 缓存 mention taste revisit cache")) {
-    const mention = config.mention ?? { enabled: false, name: "", uid: "", position: "prefix" };
-    const taste: MentionTaste = mention.taste ?? {
+  // Card 2b: Remember @mentioned user taste (single or multi-person shared taste analysis)
+  if (match("记住 喜好 口味 收藏 重温 新专辑 同步 缓存 共同 mention taste revisit cache shared")) {
+    const mention = config.mention ?? { enabled: false, name: "", uid: "", position: "prefix", targets: [], selectedIds: [] };
+    const selectedTargets = getSelectedTargets(config);
+    const isMulti = selectedTargets.length >= 2;
+    const shared = state.mentionSummary?.shared;
+    const selSet = new Set(mention.selectedIds || []);
+
+    const activeTarget = selectedTargets.find((t) => t.id === activeTasteTargetId) || selectedTargets[0] || null;
+    const taste: MentionTaste = activeTarget?.taste ?? mention.taste ?? {
       like: [],
       artists: [],
       dislike: [],
@@ -1124,14 +1622,16 @@ function renderSettings(container: HTMLElement) {
       favAlbumsSample: [],
       syncedAt: "",
     };
-    const mLabel = (mention.name || "").replace(/^@+/, "").trim() || "指定人";
     const activeLimit = mentionCacheLimitDraft !== null
       ? mentionCacheLimitDraft
       : (typeof taste.cacheLimit === "number" ? taste.cacheLimit : 30);
 
+    const effectiveMode: RecommendMode = normalizeMode(mention.taste?.recommendMode || taste.recommendMode);
+
     const modeSel = el("select", { class: "select" },
-      el("option", { value: "discover_new", text: "推荐新专辑（避开已收藏）", selected: taste.recommendMode !== "revisit_fav" }),
-      el("option", { value: "revisit_fav", text: "重温收藏专辑（挑 TA 的旧碟）", selected: taste.recommendMode === "revisit_fav" }),
+      el("option", { value: "discover_new", text: "推荐新专辑（避开已收藏）", selected: effectiveMode === "discover_new" }),
+      el("option", { value: "revisit_fav", text: isMulti ? "重温共同收藏 / 精选旧专" : "重温收藏专辑（挑 TA 的旧碟）", selected: effectiveMode === "revisit_fav" }),
+      el("option", { value: "digger", text: "Digger 淘碟（真小众高质量专辑）", selected: effectiveMode === "digger" }),
     );
     const likeInp = el("input", { class: "input", style: "width:100%", value: (taste.like || []).join("，"), placeholder: "如：Midwest Emo，后摇，独立摇滚，Krautrock" });
     const artInp = el("input", { class: "input", style: "width:100%", value: (taste.artists || []).join("，"), placeholder: "同步收藏后自动填充，也可手动增删" });
@@ -1177,32 +1677,42 @@ function renderSettings(container: HTMLElement) {
       if (limitSel.value === "custom") mentionCacheLimitDraft = resolveSelectedLimit();
     });
 
+    const syncTargetsWithUid = selectedTargets.filter((t) => Boolean(t.uid));
     const syncBtn = el("button", {
       class: "btn btn-sm",
       text: busyKey === "syncTaste"
         ? (activeLimit === -1 || activeLimit > 50 ? "分页同步中…" : "同步中…")
-        : "从主页同步收藏",
-      disabled: busyKey === "syncTaste" || !mention.uid,
+        : (isMulti ? "同步全部已选收藏" : "从主页同步收藏"),
+      disabled: busyKey === "syncTaste" || (isMulti ? syncTargetsWithUid.length === 0 : !activeTarget?.uid),
       onclick: async () => {
         const limit = resolveSelectedLimit();
         mentionCacheLimitDraft = limit;
-        if (limit === -1 || limit > 50) {
-          showToast(limit === -1 ? "正在分页同步全部收藏，遵循限流间隔约需数秒…" : `正在分页同步前 ${limit} 张收藏…`, "info");
+        if (limit === -1 || limit > 50 || isMulti) {
+          showToast(isMulti ? `正在按限流节奏同步 ${syncTargetsWithUid.length} 位好友收藏…` : "正在分页同步收藏…", "info");
         }
         busyKey = "syncTaste"; render();
         try {
-          const res = await callTool<any>("app_sync_mention_taste", { limit });
+          const payload = isMulti
+            ? { syncAll: true, limit }
+            : { targetId: activeTarget?.id, euin: activeTarget?.uid, limit };
+          const res = await callTool<any>("app_sync_mention_taste", payload);
           if (!res.ok) {
             showToast(res.error || "同步失败", "err");
           } else {
             if (state && res.config) state.config = res.config;
+            if (state && res.mentionSummary) state.mentionSummary = res.mentionSummary;
             if (state && res.scheduleMeta) state.scheduleMeta = res.scheduleMeta;
             mentionCacheLimitDraft = null;
             if (limit === 0) {
               showToast("已设置为不缓存并清空收藏样本", "ok");
             } else {
               const tip = res.partialWarning ? `（${res.partialWarning}）` : "";
-              showToast(`已同步 @${mLabel} ${res.total} 张收藏（缓存 ${res.syncedCount} 张）${tip}`, res.partialWarning ? "info" : "ok");
+              showToast(
+                isMulti
+                  ? `已完成 ${res.syncedTargets?.length || 0} 位好友收藏同步并更新共同喜好${tip}`
+                  : `已同步 @${activeTarget?.name} ${res.total} 张收藏（缓存 ${res.syncedCount} 张）${tip}`,
+                res.partialWarning ? "info" : "ok",
+              );
             }
           }
         } catch (e: any) {
@@ -1231,7 +1741,7 @@ function renderSettings(container: HTMLElement) {
     const sampleWrap = sampleAlbums.length
       ? el("div", { class: "row-col", style: "gap:5px; margin-top:6px" },
           el("div", { style: "display:flex; align-items:center; justify-content:space-between; gap:8px" },
-            el("div", { class: "row-label", text: expandMentionAlbums ? `已缓存全部 ${sampleAlbums.length} 张样本` : `已缓存收藏样本（展示前 ${displayAlbums.length} 张）` }),
+            el("div", { class: "row-label", text: expandMentionAlbums ? `@${activeTarget?.name || ""} 已缓存全部 ${sampleAlbums.length} 张` : `@${activeTarget?.name || ""} 收藏样本（展示前 ${displayAlbums.length} 张）` }),
             sampleAlbums.length > 10
               ? el("button", {
                   class: "link-btn",
@@ -1245,49 +1755,133 @@ function renderSettings(container: HTMLElement) {
             ? el("div", { class: "row-hint", text: `另有 ${sampleAlbums.length - 10} 张缓存样本（平台总收藏 ${taste.favAlbumTotal} 张）。` })
             : null,
         )
-      : el("div", { class: "row-hint", text: taste.cacheLimit === 0 ? "当前设为「不缓存 (0 张)」。调整上限并点击同步即可拉取。" : mention.uid ? "点击右上「从主页同步收藏」自动记住对方公开收藏的专辑。" : "请先在上方「评论 @ 指定人」填入 encryptUin 后再同步。" });
+      : el("div", { class: "row-hint", text: taste.cacheLimit === 0 ? "当前设为「不缓存 (0 张)」。调整上限并点击同步即可拉取。" : activeTarget?.uid ? "点击右上同步按钮拉取 TA 的公开收藏专辑。" : "请先在上方填写并保存该好友的 encryptUin 后再同步。" });
 
+    const sharedAnalysisBox = isMulti && shared
+      ? el("div", { class: "shared-box" },
+          el("div", { style: "display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap" },
+            el("div", { class: "row-label", text: `多人共同喜好分析（已选 ${shared.memberCount} 位：${shared.memberNames.map((n) => `@${n}`).join("、")}）` }),
+            el("span", { class: "row-hint", text: `总收藏 ${shared.totalFavSum} 张 · 去重联合样本 ${shared.unionSampleCount} 张` }),
+          ),
+          shared.commonLikes.length
+            ? el("div", { class: "row-col", style: "padding:2px 0; border-top:none; gap:4px" },
+                el("div", { class: "row-hint", text: "共同喜欢风格（交集）：" }),
+                el("div", { class: "chip-row" },
+                  ...shared.commonLikes.map((x) => el("span", { class: "chip-tag accent", text: `${x.tag} · ${x.count}人` })),
+                ),
+              )
+            : el("div", { class: "row-hint", text: shared.unionLikes.length ? `暂无严格风格交集，将综合并集探索：${shared.unionLikes.slice(0, 8).join(" / ")}` : "提示：给各位好友补充风格关键词或同步收藏后，可看到更精准的风格交集。" }),
+          shared.commonArtists.length
+            ? el("div", { class: "row-col", style: "padding:2px 0; border-top:none; gap:4px" },
+                el("div", { class: "row-hint", text: "共同常听歌手 / 乐队：" }),
+                el("div", { class: "chip-row" },
+                  ...shared.commonArtists.slice(0, 12).map((x) => el("span", { class: "chip-tag", text: `${x.name} (${x.count}人)` })),
+                ),
+              )
+            : el("div", { class: "row-hint", text: "共同常听歌手：暂无交集（可先同步各位的收藏专辑，系统会自动从收藏歌手中交叉比对）。" }),
+          shared.commonAlbums.length
+            ? el("div", { class: "row-col", style: "padding:2px 0; border-top:none; gap:4px" },
+                el("div", { class: "row-hint", text: `共同收藏专辑（${shared.commonAlbums.length} 张）：` }),
+                ...shared.commonAlbums.slice(0, 6).map((a) =>
+                  el("div", { class: "album-mini" },
+                    el("span", { class: "album-mini-name", text: `${a.name} (${a.count}人共藏)` }),
+                    el("div", { style: "display:flex; gap:6px; align-items:center; flex-shrink:0" },
+                      el("span", { class: "album-mini-sub", text: a.singer || "" }),
+                      a.mid
+                        ? el("button", { class: "link-btn", text: "打开", onclick: () => openExternal(`https://i2.y.qq.com/a/album/${a.mid}`) })
+                        : null,
+                    ),
+                  ),
+                ),
+              )
+            : null,
+          shared.sharedDislike.length
+            ? el("div", { class: "row-hint", text: `合并避雷词：${shared.sharedDislike.join(" / ")}` })
+            : null,
+        )
+      : null;
+
+    const memberSwitcher = isMulti
+      ? el("div", { class: "row", style: "padding:4px 0 8px; border-top:none" },
+          el("div", { class: "row-label", text: "查看/编辑单个成员档案" }),
+          el("div", { class: "seg" },
+            ...selectedTargets.map((t) =>
+              el("button", {
+                class: `seg-btn ${activeTarget?.id === t.id ? "active" : ""}`,
+                text: `@${t.name}`,
+                onclick: () => {
+                  activeTasteTargetId = t.id;
+                  mentionCacheLimitDraft = null;
+                  expandMentionAlbums = false;
+                  render();
+                },
+              }),
+            ),
+          ),
+        )
+      : null;
+
+    const mLabel = activeTarget?.name || "未选择";
     const limitLabel = taste.cacheLimit === -1 ? "全部" : `${taste.cacheLimit} 张`;
     container.appendChild(
       el("div", { class: "card" },
         el("div", { class: "card-head" },
-          el("div", { style: "display:flex; align-items:center; gap:6px; min-width:0" },
-            el("div", { class: "card-title", text: "记住 @ 指定人喜好" }),
-            el("span", { class: "title-badge", text: `@${mLabel}` }),
+          el("div", { style: "display:flex; align-items:center; gap:6px; min-width:0; flex-wrap:wrap" },
+            el("div", { class: "card-title", text: isMulti ? "多人共同喜好分析" : "记住 @ 指定人喜好" }),
+            ...(isMulti
+              ? selectedTargets.slice(0, 4).map((t) => el("span", { class: "title-badge ok", text: `@${t.name}` }))
+              : [el("span", { class: "title-badge", text: selectedTargets.length ? `@${mLabel}` : "未选择" })]),
           ),
           el("div", { class: "btn-row" },
             syncBtn,
             el("button", {
               class: "btn btn-sm btn-primary",
               text: "保存喜好",
+              disabled: !activeTarget,
               onclick: () => {
-                const modeVal: "discover_new" | "revisit_fav" = modeSel.value === "revisit_fav" ? "revisit_fav" : "discover_new";
+                if (!activeTarget) return;
+                const modeVal: RecommendMode = normalizeMode(modeSel.value);
                 const limVal = resolveSelectedLimit();
                 mentionCacheLimitDraft = null;
                 if (scheduleDraft) scheduleDraft.mode = modeVal;
+                const nextTargets = (mention.targets || []).map((t) => {
+                  if (t.id === activeTarget.id) {
+                    return {
+                      ...t,
+                      taste: {
+                        ...(t.taste || {}),
+                        recommendMode: modeVal,
+                        cacheLimit: limVal,
+                        like: likeInp.value.split(/[,，、\n]+/).map((s) => s.trim()).filter(Boolean),
+                        artists: artInp.value.split(/[,，、\n]+/).map((s) => s.trim()).filter(Boolean),
+                        dislike: disInp.value.split(/[,，、\n]+/).map((s) => s.trim()).filter(Boolean),
+                        notes: noteTa.value.trim(),
+                      },
+                    };
+                  }
+                  if (selSet.has(t.id)) {
+                    return { ...t, taste: { ...(t.taste || {}), recommendMode: modeVal } };
+                  }
+                  return t;
+                });
                 return saveConfigPatch({
-                  mention: {
-                    taste: {
-                      recommendMode: modeVal,
-                      cacheLimit: limVal,
-                      like: likeInp.value.split(/[,，、\n]+/).map((s) => s.trim()).filter(Boolean),
-                      artists: artInp.value.split(/[,，、\n]+/).map((s) => s.trim()).filter(Boolean),
-                      dislike: disInp.value.split(/[,，、\n]+/).map((s) => s.trim()).filter(Boolean),
-                      notes: noteTa.value.trim(),
-                    },
-                  },
+                  mention: { targets: nextTargets },
                   schedule: { mode: modeVal },
-                }, "已记住 TA 的喜好");
+                }, isMulti ? `已保存 @${activeTarget.name} 喜好并刷新共同分析` : "已记住 TA 的喜好");
               },
             }),
           ),
         ),
-        el("div", {
-          class: "pill-row",
-          text: taste.favAlbumTotal > 0
-            ? `收藏总数：${taste.favAlbumTotal} 张 · 缓存：${sampleAlbums.length} 张（上限：${limitLabel}）${taste.syncedAt ? ` · 同步于 ${formatTime(taste.syncedAt)}` : ""}`
-            : `尚未同步对方收藏专辑（当前缓存上限：${limitLabel}）`,
-        }),
+        sharedAnalysisBox,
+        memberSwitcher,
+        activeTarget
+          ? el("div", {
+              class: "pill-row",
+              text: taste.favAlbumTotal > 0
+                ? `@${mLabel} 收藏总数：${taste.favAlbumTotal} 张 · 缓存：${sampleAlbums.length} 张（上限：${limitLabel}）${taste.syncedAt ? ` · 同步于 ${formatTime(taste.syncedAt)}` : ""}`
+                : `@${mLabel} 尚未同步收藏专辑（当前缓存上限：${limitLabel}）`,
+            })
+          : el("div", { class: "row-hint", text: "请先在上方「评论 @ 对象管理」勾选至少 1 位好友。" }),
         el("div", { class: "row" }, el("div", { class: "row-label", text: "推荐 / 互动模式" }), modeSel),
         el("div", { class: "row" },
           el("div", null,
@@ -1296,9 +1890,9 @@ function renderSettings(container: HTMLElement) {
           ),
           el("div", { style: "display:flex; gap:6px; align-items:center" }, limitSel, customLimitInp),
         ),
-        el("div", { class: "row-col" }, el("div", { class: "row-label", text: "TA 喜欢的风格 / 关键词" }), likeInp),
-        el("div", { class: "row-col" }, el("div", { class: "row-label", text: "TA 常听的歌手 / 乐队" }), artInp),
-        el("div", { class: "row-col" }, el("div", { class: "row-label", text: "TA 不喜欢 / 避雷" }), disInp),
+        el("div", { class: "row-col" }, el("div", { class: "row-label", text: `@${mLabel} 喜欢的风格 / 关键词` }), likeInp),
+        el("div", { class: "row-col" }, el("div", { class: "row-label", text: `@${mLabel} 常听的歌手 / 乐队` }), artInp),
+        el("div", { class: "row-col" }, el("div", { class: "row-label", text: `@${mLabel} 不喜欢 / 避雷` }), disInp),
         el("div", { class: "row-col" }, el("div", { class: "row-label", text: "补充备注" }), noteTa),
         sampleWrap,
       ),
@@ -1317,7 +1911,7 @@ function renderSettings(container: HTMLElement) {
         el("div", {
           class: "pill-row",
           text: sched
-            ? `${sched.enabled ? "已开启" : "未开启"} · ${formatDaysShort(sched.days || [])} ${(sched.times || []).join(" / ")} · ${sched.mode === "revisit_fav" ? "重温收藏专辑" : "推荐新专辑"}`
+            ? `${sched.enabled ? "已开启" : "未开启"} · ${formatDaysShort(sched.days || [])} ${(sched.times || []).join(" / ")} · ${getModeLabel(normalizeMode(sched.mode))}`
             : "前往右侧时钟图标「定时触发」页签设置自定义时间点。",
         }),
       ),
@@ -1325,25 +1919,33 @@ function renderSettings(container: HTMLElement) {
   }
 
   // Card 3: Rate limit parameters
-  if (match("每日上限 去重 冷却 间隔 risk limit cooldown")) {
-    const limitInp = el("input", { class: "input input-num", type: "number", min: 0, max: 20, value: String(config.comment.dailyLimit) });
+  if (match("每日上限 去重 冷却 间隔 risk limit cooldown 配额")) {
+    const limitInp = el("input", { id: "dailyLimitInput", class: "input input-num", type: "number", min: 0, max: 20, value: String(config.comment.dailyLimit) });
     const dedupInp = el("input", { class: "input input-num", type: "number", min: 0, max: 365, value: String(config.comment.dedupDays) });
     const gapInp = el("input", { class: "input input-num", type: "number", min: 60, value: String(config.risk.writeGapSec) });
     const minMsInp = el("input", { class: "input input-num", type: "number", min: 1000, value: String(config.risk.minGapMs) });
     container.appendChild(
-      el("div", { class: "card" },
+      el("div", { id: "quotaCard", class: "card" },
         el("div", { class: "card-head" },
           el("div", { class: "card-title", text: "配额与频率限制" }),
           el("button", {
             class: "btn btn-sm btn-primary",
             text: "应用",
-            onclick: () => saveConfigPatch({
-              comment: { dailyLimit: Number(limitInp.value), dedupDays: Number(dedupInp.value) },
-              risk: { writeGapSec: Number(gapInp.value), minGapMs: Number(minMsInp.value) },
-            }),
+            onclick: () => {
+              const dl = Math.max(0, Math.min(20, Math.floor(Number(limitInp.value) || 0)));
+              return saveConfigPatch({
+                comment: { dailyLimit: dl, dedupDays: Number(dedupInp.value) },
+                risk: {
+                  writeGapSec: Number(gapInp.value),
+                  minGapMs: Number(minMsInp.value),
+                  writeDaily: Math.max(1, dl),
+                  writeHourly: Math.max(1, dl),
+                },
+              }, `限额已更新（每日上限 ${dl} 条，含底层写配额）`);
+            },
           }),
         ),
-        el("div", { class: "row" }, el("div", { class: "row-label", text: "每日评论上限" }), limitInp),
+        el("div", { class: "row" }, el("div", null, el("div", { class: "row-label", text: "每日评论上限" }), el("div", { class: "row-hint", text: "同步生效于每日及每小时底层写配额（0～20）" })), limitInp),
         el("div", { class: "row" }, el("div", { class: "row-label", text: "同目标去重天数" }), dedupInp),
         el("div", { class: "row" }, el("div", null, el("div", { class: "row-label", text: "写操作冷却（秒）" }), el("div", { class: "row-hint", text: "硬下限 60 秒" })), gapInp),
         el("div", { class: "row" }, el("div", null, el("div", { class: "row-label", text: "最小请求间隔（毫秒）" }), el("div", { class: "row-hint", text: "硬下限 1000 ms" })), minMsInp),
@@ -1399,7 +2001,9 @@ function renderSettings(container: HTMLElement) {
               const res = await callTool<any>("app_save_persona", { text: pTa.value });
               if (res.ok && state) {
                 state.persona = pTa.value;
-                showToast(`已保存人设（${res.bytes} 字节）`, "ok");
+                if (res.scheduleMeta) state.scheduleMeta = res.scheduleMeta;
+                showToast(`已保存人设（${res.bytes} 字节），写评/日记提示将自动生效`, "ok");
+                render();
               }
             },
           }),
@@ -1436,6 +2040,7 @@ function renderSchedule(container: HTMLElement) {
   if (!state) return;
   const { config, recentEvents } = state;
   const draft = ensureScheduleDraft(config);
+  const tDraft = ensureTriggerDraft(config);
   const meta = state.scheduleMeta;
   const dayNames = ["日", "一", "二", "三", "四", "五", "六"];
   const presetTimes = ["09:00", "12:30", "21:30", "23:00"];
@@ -1443,11 +2048,15 @@ function renderSchedule(container: HTMLElement) {
   const saveSched = async (nextDraft: ScheduleConfig, msg = "已保存定时触发设置") => {
     busyKey = "saveSched"; render();
     try {
-      const res = await callTool<any>("app_save_schedule", { schedule: { ...nextDraft } });
+      const res = await callTool<any>("app_save_schedule", {
+        schedule: { ...nextDraft },
+        trigger: { ...tDraft },
+      });
       if (res.ok && state) {
         state.config = res.config;
         state.scheduleMeta = res.scheduleMeta;
         scheduleDraft = null;
+        triggerDraft = null;
         showToast(msg, "ok");
       } else {
         showToast(res.error || "保存定时失败", "err");
@@ -1473,13 +2082,17 @@ function renderSchedule(container: HTMLElement) {
       ),
       el("div", { class: "pill-row", text: `下次触发：${computeNextTrigger(draft)}` }),
       el("div", { class: "btn-row" },
-        canSendMessage
-          ? el("button", {
-              class: "btn btn-primary btn-sm",
-              text: "立即按此规则执行",
-              onclick: () => askAgent(buildQuickPrompt(config, draft.mode)),
-            })
-          : el("span", { class: "row-hint", text: "请在对话侧边栏打开以支持控制板内到点自动触发。" }),
+        el("button", {
+          class: "btn btn-primary btn-sm",
+          text: "立即按此规则执行",
+          onclick: () => askAgent(
+            buildQuickPrompt(config, draft.mode),
+            getModeTitleText(draft.mode),
+          ),
+        }),
+        !canSendMessage
+          ? el("span", { class: "row-hint", text: "全屏视图点击后会自动新建对话执行（或复制指令）。" })
+          : null,
       ),
     ),
   );
@@ -1554,7 +2167,116 @@ function renderSchedule(container: HTMLElement) {
     ),
   );
 
-  // Card 3: Mode, action & custom prompt note
+  // Card 3: Trigger target & workspace configuration
+  const targetSel = el("select", { class: "select" },
+    el("option", { value: "auto_new", text: "自动开启新对话（推荐，不打断当前聊天）", selected: tDraft.targetMode === "auto_new" }),
+    el("option", { value: "current", text: "发送到当前对话（侧边栏直发）", selected: tDraft.targetMode === "current" }),
+    el("option", { value: "workspace_new", text: "在指定工作空间 / 项目开启新对话", selected: tDraft.targetMode === "workspace_new" }),
+  );
+  targetSel.addEventListener("change", () => {
+    tDraft.targetMode = targetSel.value === "current" || targetSel.value === "workspace_new" ? targetSel.value : "auto_new";
+    render();
+  });
+
+  const projInp = el("input", {
+    class: "input mono",
+    style: "flex:1; min-width:0",
+    value: tDraft.projectId || "",
+    placeholder: "可选：留空默认当前/全局项目，或点击右侧读取已有项目",
+  });
+  projInp.addEventListener("input", () => { tDraft.projectId = projInp.value.trim(); });
+
+  const wsUriInp = el("input", {
+    class: "input mono",
+    style: "width:100%",
+    value: tDraft.workspaceUri || "",
+    placeholder: "可选：后台定时绑定的本地目录（如 D:\\notes 或 file:///...）",
+  });
+  wsUriInp.addEventListener("input", () => { tDraft.workspaceUri = wsUriInp.value.trim(); });
+
+  const modelSel = el("select", { class: "select" },
+    el("option", { value: "flash", text: "flash（均衡推荐）", selected: tDraft.model === "flash" }),
+    el("option", { value: "pro", text: "pro（深度推理）", selected: tDraft.model === "pro" }),
+    el("option", { value: "flash_lite", text: "flash_lite（轻量快速）", selected: tDraft.model === "flash_lite" }),
+  );
+  modelSel.addEventListener("change", () => {
+    tDraft.model = modelSel.value === "pro" || modelSel.value === "flash_lite" ? modelSel.value : "flash";
+  });
+
+  const projPickSel = workspaceListCache && workspaceListCache.length
+    ? el("select", { class: "select", style: "width:100%" },
+        el("option", { value: "", text: "从最近工作空间 / 项目中选择…", selected: !tDraft.projectId }),
+        ...workspaceListCache.map((p) =>
+          el("option", {
+            value: p.projectId,
+            text: `${p.latestTitle}（${p.projectId.slice(0, 8)} · ${p.count} 个对话）`,
+            selected: tDraft.projectId === p.projectId,
+          }),
+        ),
+      )
+    : null;
+  if (projPickSel) {
+    projPickSel.addEventListener("change", () => {
+      if (projPickSel.value) {
+        tDraft.projectId = projPickSel.value;
+        projInp.value = projPickSel.value;
+      }
+    });
+  }
+
+  container.appendChild(
+    el("div", { class: "card" },
+      el("div", { class: "card-head" },
+        el("div", { class: "card-title", text: "触发目标与工作空间" }),
+        el("button", {
+          class: "btn btn-sm",
+          text: busyKey === "loadWs" ? "读取中…" : "读取工作空间",
+          disabled: busyKey === "loadWs",
+          onclick: async () => {
+            busyKey = "loadWs"; render();
+            try {
+              const res = await callTool<any>("app_list_workspaces");
+              workspaceListCache = Array.isArray(res?.projects) ? res.projects : [];
+              if (!res?.available) {
+                showToast("当前环境无法列出项目，可直接粘贴 projectId 或使用自动开新对话", "info");
+              } else if (!workspaceListCache.length) {
+                showToast("未检测到归属项目，可直接使用「自动开启新对话」", "info");
+              } else {
+                showToast(`已读取 ${workspaceListCache.length} 个工作空间 / 项目`, "ok");
+              }
+            } catch (e: any) {
+              showToast(`读取失败：${e?.message || e}`, "err");
+            }
+            busyKey = ""; render();
+          },
+        }),
+      ),
+      el("div", {
+        class: "pill-row",
+        text: `当前模式：${canSendMessage ? "对话侧边栏（支持当前对话与自动开新对话）" : "全局全屏视图（支持自动新建对话与指定项目）"}`,
+      }),
+      el("div", { class: "row" }, el("div", { class: "row-label", text: "触发目标" }), targetSel),
+      el("div", { class: "row-col", style: "gap:5px" },
+        el("div", { class: "row-label", text: "指定项目 / 工作空间 ID（用于「指定工作空间」模式）" }),
+        projPickSel,
+        el("div", { style: "display:flex; gap:6px; align-items:center" }, projInp),
+      ),
+      el("div", { class: "row-col", style: "gap:5px" },
+        el("div", { class: "row-label", text: "定时绑定本地目录（可选，写入 workspace_uris）" }),
+        wsUriInp,
+      ),
+      el("div", { class: "row" }, el("div", { class: "row-label", text: "新对话模型档位" }), modelSel),
+      el("div", { class: "row" },
+        el("div", null,
+          el("div", { class: "row-label", text: "后台定时复用同一专属对话" }),
+          el("div", { class: "row-hint", text: "开启后每次定时都会续写同一个逛歌对话（--reuse-conversation）" }),
+        ),
+        makeSwitch(tDraft.reuseConversation, (v) => { tDraft.reuseConversation = v; render(); }),
+      ),
+    ),
+  );
+
+  // Card 4: Mode, action & custom prompt note
   const actSel = el("select", { class: "select" },
     el("option", { value: "discover_and_comment", text: "寻碟 + 写日记 + 低频留评", selected: draft.action !== "discover_and_diary" }),
     el("option", { value: "discover_and_diary", text: "仅寻碟 + 写公开日记", selected: draft.action === "discover_and_diary" }),
@@ -1584,16 +2306,19 @@ function renderSchedule(container: HTMLElement) {
       el("div", { class: "row" },
         el("div", { class: "row-label", text: "推荐模式" }),
         el("div", { class: "seg" },
-          el("button", {
-            class: `seg-btn ${draft.mode === "discover_new" ? "active" : ""}`,
-            text: "推荐新专辑",
-            onclick: () => { draft.mode = "discover_new"; render(); },
-          }),
-          el("button", {
-            class: `seg-btn ${draft.mode === "revisit_fav" ? "active" : ""}`,
-            text: "重温收藏专辑",
-            onclick: () => { draft.mode = "revisit_fav"; render(); },
-          }),
+          ...(
+            [
+              { id: "discover_new", label: "推荐新专辑" },
+              { id: "revisit_fav", label: "重温收藏专辑" },
+              { id: "digger", label: "Digger 淘碟" },
+            ] as const
+          ).map((opt) =>
+            el("button", {
+              class: `seg-btn ${draft.mode === opt.id ? "active" : ""}`,
+              text: opt.label,
+              onclick: () => { draft.mode = opt.id; render(); },
+            }),
+          ),
         ),
       ),
       el("div", { class: "row" }, el("div", { class: "row-label", text: "执行动作" }), actSel),
@@ -1615,7 +2340,7 @@ function renderSchedule(container: HTMLElement) {
           ? el("span", { class: "row-hint", text: `上次触发：${formatTime(config.schedule.lastTriggeredAt)}` })
           : null,
       ),
-      el("div", { class: "row-hint", text: "控制板在对话侧边栏保持打开时，每 15 秒校验一次本地时间，命中任意多个自定义 HH:MM 时间点都会自动触发（同一分钟防重复）。同时会自动同步 Cron 规则供后台定时自动化使用。" }),
+      el("div", { class: "row-hint", text: "控制板保持打开时，每 15 秒校验一次本地时间，命中任意多个自定义 HH:MM 时间点都会自动触发（同一分钟防重复；全屏视图自动新建对话执行，侧边栏直发当前对话）。同时会自动同步 Cron 规则供后台定时自动化使用。" }),
       meta
         ? el("div", { class: "pill-row mono", style: "margin-top:8px", text: `同步 Cron：${meta.cron}（${meta.sidecarExists ? "后台配置已就绪" : "待保存"}）` })
         : null,

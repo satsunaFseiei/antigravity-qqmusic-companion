@@ -1,10 +1,21 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { HOME } from './paths.mjs'
+import { computeMentionSummary, getRecommendModeLabel, normalizeRecommendMode, readPersona } from './config.mjs'
 
 export const DEFAULT_SIDECAR_ID = 'qqmusic-companion-schedule'
 
 const DAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+
+export function toWorkspaceFileUri(raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return ''
+  if (/^file:\/\//i.test(s)) return s
+  const normalized = s.replace(/\\/g, '/')
+  if (/^[a-zA-Z]:\//.test(normalized)) return `file:///${normalized}`
+  if (normalized.startsWith('/')) return `file://${normalized}`
+  return normalized
+}
 
 export function getSidecarJsonPath(sidecarId = DEFAULT_SIDECAR_ID, baseDirOverride = '') {
   const safeId = String(sidecarId || DEFAULT_SIDECAR_ID).replace(/[^a-zA-Z0-9_-]/g, '') || DEFAULT_SIDECAR_ID
@@ -70,13 +81,20 @@ export function buildCronExpression(schedule = {}) {
   }
 }
 
-export function buildSchedulePrompt(config = {}, override = {}) {
+export function buildSchedulePrompt(config = {}, override = {}, personaOverride = null) {
   const sched = { ...(config.schedule || {}), ...(override || {}) }
-  const mode = sched.mode === 'revisit_fav' ? 'revisit_fav' : 'discover_new'
+  const mode = normalizeRecommendMode(sched.mode)
   const action = sched.action === 'discover_and_diary' ? 'discover_and_diary' : 'discover_and_comment'
   const useMentionTaste = sched.useMentionTaste !== false
   const mention = config.mention || {}
-  const mentionName = String(mention.name || '').replace(/^@+/, '').trim()
+  const summary = computeMentionSummary(mention)
+  const selectedTargets = summary.selectedTargets || []
+  const tagDisplay = selectedTargets.length
+    ? selectedTargets.map((t) => `@${t.name}`).join('、')
+    : (String(mention.name || '').replace(/^@+/, '').trim() ? `@${String(mention.name || '').replace(/^@+/, '').trim()}` : '')
+  const atInline = selectedTargets.length
+    ? selectedTargets.map((t) => `@${t.name}`).join(' ')
+    : (String(mention.name || '').replace(/^@+/, '').trim() ? `@${String(mention.name || '').replace(/^@+/, '').trim()}` : '')
   const taste = mention.taste || {}
   const commentEnabled = config.comment?.enabled !== false && action === 'discover_and_comment'
 
@@ -85,33 +103,74 @@ export function buildSchedulePrompt(config = {}, override = {}) {
   ]
 
   const tasteSummaryBits = []
-  if (useMentionTaste && mentionName) {
-    if (Array.isArray(taste.like) && taste.like.length) tasteSummaryBits.push(`风格偏好：${taste.like.join(' / ')}`)
-    if (Array.isArray(taste.artists) && taste.artists.length) tasteSummaryBits.push(`常听歌手：${taste.artists.slice(0, 10).join('、')}`)
-    if (Array.isArray(taste.dislike) && taste.dislike.length) tasteSummaryBits.push(`避雷：${taste.dislike.join(' / ')}`)
-    if (taste.notes) tasteSummaryBits.push(`备注：${taste.notes}`)
+  if (useMentionTaste && tagDisplay) {
+    if (summary.shared) {
+      const sh = summary.shared
+      if (sh.commonLikes.length) {
+        tasteSummaryBits.push(`共同风格交集：${sh.commonLikes.map((x) => `${x.tag}(${x.count}人)`).join(' / ')}`)
+      } else if (sh.unionLikes.length) {
+        tasteSummaryBits.push(`风格并集：${sh.unionLikes.slice(0, 8).join(' / ')}`)
+      }
+      if (sh.commonArtists.length) {
+        tasteSummaryBits.push(`共同常听歌手：${sh.commonArtists.slice(0, 8).map((x) => `${x.name}(${x.count}人)`).join('、')}`)
+      }
+      if (sh.commonAlbums.length) {
+        tasteSummaryBits.push(`共同收藏专辑：${sh.commonAlbums.slice(0, 5).map((a) => `《${a.name}》`).join('、')}${sh.commonAlbums.length > 5 ? `等${sh.commonAlbums.length}张` : ''}`)
+      }
+      if (sh.sharedDislike.length) tasteSummaryBits.push(`合并避雷：${sh.sharedDislike.join(' / ')}`)
+    } else {
+      if (Array.isArray(taste.like) && taste.like.length) tasteSummaryBits.push(`风格偏好：${taste.like.join(' / ')}`)
+      if (Array.isArray(taste.artists) && taste.artists.length) tasteSummaryBits.push(`常听歌手：${taste.artists.slice(0, 10).join('、')}`)
+      if (Array.isArray(taste.dislike) && taste.dislike.length) tasteSummaryBits.push(`避雷：${taste.dislike.join(' / ')}`)
+      if (taste.notes) tasteSummaryBits.push(`备注：${taste.notes}`)
+    }
   }
 
   if (mode === 'revisit_fav') {
-    const targetText = mentionName ? `@${mentionName}` : '目标好友'
+    const targetText = tagDisplay || '目标好友'
+    const sharedHint = summary.shared
+      ? '（多人模式：优先挑选大家共同收藏的专辑，或共同常听歌手的代表旧专）'
+      : ''
     parts.push(
-      `本次模式为【重温收藏专辑】：请优先从已记住的 ${targetText} 公开收藏专辑样本（或运行 qqm user-albums --page 1 --num 30 查看更多）中，挑出 2 张不在最近公开日记里刚写过、最值得重温的收藏旧专，细读曲目与热评。`,
+      `本次模式为【重温收藏专辑】：请优先从已记住的 ${targetText} 公开收藏专辑样本${sharedHint}（必要时运行 qqm user-albums 查看更多）中，挑出 2 张不在最近公开日记里刚写过、最值得重温的收藏旧专，细读曲目与热评。`,
+    )
+  } else if (mode === 'digger') {
+    const joinTaste = tasteSummaryBits.length
+      ? (summary.shared
+        ? `，并结合多人（${tagDisplay}）共同喜好分析（${tasteSummaryBits.join('；')}）`
+        : `，并结合 ${tagDisplay} 的喜好（${tasteSummaryBits.join('；')}）`)
+      : ''
+    const avoidLabel = summary.shared ? '多方' : '双方'
+    parts.push(
+      `本次模式为【Digger 淘碟（真小众高质量专辑挖掘）】：请务必先执行 qqm digger 从相似独立音乐人与深层分页中量化淘碟（必要时配合 qqm singer-similar / qqm singer-albums 顺藤摸瓜）。严格遵循真小众门槛：专辑评论数控制在 3~800 条之间、曲目至少 4 首（优先完整录音室专辑），坚决剔除热门流行爆款、网络口水歌、翻唱拼盘、DJ串烧、伴奏与合集。结合我的口味（${(config.preferences?.like || []).join(' / ') || '独立摇滚'}）${joinTaste}，避开${avoidLabel}已收藏及历史公开日记推荐过的专辑，精选 2 张审美质感出众的冷门佳作，细读曲目、流派/厂牌与评论区口碑。`,
     )
   } else {
-    const joinTaste = tasteSummaryBits.length ? `，并结合 @${mentionName} 的喜好（${tasteSummaryBits.join('；')}）` : ''
+    const joinTaste = tasteSummaryBits.length
+      ? (summary.shared
+        ? `，并结合多人（${tagDisplay}）共同喜好分析（${tasteSummaryBits.join('；')}）`
+        : `，并结合 ${tagDisplay} 的喜好（${tasteSummaryBits.join('；')}）`)
+      : ''
+    const avoidLabel = summary.shared ? '多方' : '双方'
     parts.push(
-      `本次模式为【推荐新专辑】：请结合我的口味（${(config.preferences?.like || []).join(' / ') || '独立摇滚'}）${joinTaste}，避开双方已收藏及历史公开日记推荐过的专辑，挑选 2 张值得整专听的新专辑，细读曲目与热评。`,
+      `本次模式为【推荐新专辑】：请结合我的口味（${(config.preferences?.like || []).join(' / ') || '独立摇滚'}）${joinTaste}，避开${avoidLabel}已收藏及历史公开日记推荐过的专辑，挑选 2 张值得整专听的新专辑，细读曲目与热评。`,
     )
   }
 
   if (useMentionTaste && mode === 'revisit_fav' && tasteSummaryBits.length) {
-    parts.push(`参考 @${mentionName} 的偏好信息（${tasteSummaryBits.join('；')}）。`)
+    parts.push(`参考 ${tagDisplay} 的偏好信息（${tasteSummaryBits.join('；')}）。`)
+  }
+
+  const personaText = (personaOverride !== null && personaOverride !== undefined)
+    ? String(personaOverride).trim()
+    : String(override?.persona ?? readPersona()).trim()
+  if (personaText) {
+    parts.push(`必须严格遵循以下【专属乐评人设】来起草公开日记与评论（若人设要求结尾加专属署名或标签，务必落在评论正文末尾并保持语气一致）：「${personaText.slice(0, 800)}」。`)
   }
 
   parts.push('随后将 2 张专辑的名称、歌手、整专亮点、热评共鸣与 H5 链接追加写入公开日记（qqm diary append --kind public）。')
 
   if (commentEnabled) {
-    const mentionTip = mention.enabled && mentionName ? `（按配置自动附带结构化 AtList @${mentionName}）` : ''
+    const mentionTip = mention.enabled && atInline ? `（按配置自动附带结构化 AtList ${atInline}）` : ''
     parts.push(`最后挑选 1 张最契合的专辑或其中代表单曲，先干跑确认无误后通过 qqm comment --go 直接发表 1 条真诚评论${mentionTip}，严格遵守每日上限、30 天去重、冷却与风控保护。`)
   } else {
     parts.push('本次仅写公开日记，不要发表评论。')
@@ -143,22 +202,33 @@ export function getScheduleMeta(config = {}, baseDirOverride = '') {
 
 export function syncScheduleSidecar(config = {}, baseDirOverride = '') {
   const sched = config.schedule || {}
+  const trigger = config.trigger || {}
   const sidecarId = String(sched.sidecarId || DEFAULT_SIDECAR_ID).trim() || DEFAULT_SIDECAR_ID
   const filePath = getSidecarJsonPath(sidecarId, baseDirOverride)
   const cronInfo = buildCronExpression(sched)
   const prompt = buildSchedulePrompt(config)
-  const modeLabel = sched.mode === 'revisit_fav' ? '重温收藏专辑' : '推荐新专辑'
+  const modeLabel = getRecommendModeLabel(sched.mode)
   const actionLabel = sched.action === 'discover_and_diary' ? '写公开日记' : '写公开日记并低频留评'
+  const model = ['flash', 'pro', 'flash_lite'].includes(trigger.model) ? trigger.model : 'flash'
+  const reuse = trigger.reuseConversation !== false
+  const workspaceUri = toWorkspaceFileUri(trigger.workspaceUri)
+
+  const args = [cronInfo.cron]
+  if (reuse) args.push('--reuse-conversation')
+  args.push('agentapi', 'new-conversation', `--model=${model}`, '--', prompt)
 
   const payload = {
     builtin: 'schedule',
-    args: [cronInfo.cron, 'agentapi', 'new-conversation', '--', prompt],
+    args,
     restart_policy: 'always',
     display_name: 'QQ音乐定时寻碟与留评',
     description: `${cronInfo.daysLabel} ${cronInfo.times.join('、')} (${cronInfo.timezone}) 执行「${modeLabel}」并${actionLabel}。`,
     agent_permissions: {
       access_grants: ['command(node)'],
     },
+  }
+  if (workspaceUri) {
+    payload.workspace_uris = [workspaceUri]
   }
 
   fs.mkdirSync(path.dirname(filePath), { recursive: true })

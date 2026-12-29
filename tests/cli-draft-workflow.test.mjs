@@ -110,4 +110,115 @@ test('buildAtList computes Unicode code-point offsets accurately', () => {
     buildAtList('@好友甲 来听', { enabled: false, name: '好友甲', uid: 'oKExampleEuin01', position: 'prefix' }),
     [],
   )
+  // Structured targets preserve exact per-target uid alignment even when first friend has no uid
+  assert.deepEqual(
+    buildAtList('@甲 @乙 这张很适合', {
+      enabled: true,
+      position: 'prefix',
+      targets: [
+        { id: 'name:甲', name: '甲', uid: '' },
+        { id: 'uidB', name: '乙', uid: 'uidB' },
+      ],
+      selectedIds: ['name:甲', 'uidB'],
+    }),
+    [{ T: 0, S: 3, E: 4, ID: 'uidB' }],
+  )
+})
+
+test('CLI qqm mention CRUD, selection switching, analyze, and dry-run multi-@ work offline', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqm-mention-cli-'))
+  try {
+    runCli(['config', 'set', '--key', 'mention.enabled', '--value', 'true'], dir)
+    runCli(['config', 'set', '--key', 'mention.position', '--value', 'prefix'], dir)
+
+    const addA = runCli(['mention', 'add', '--name', '好友A', '--uid', 'euinA', '--select'], dir)
+    assert.equal(addA.ok, true)
+    assert.equal(addA.summary.mode, 'single')
+
+    // Second target without --select stays unselected until explicitly selected
+    const addB = runCli(['mention', 'add', '--name', '好友B', '--uid', 'euinB'], dir)
+    assert.equal(addB.ok, true)
+    assert.equal(addB.summary.targetCount, 2)
+    assert.equal(addB.summary.selectedCount, 1)
+
+    // Inject tastes directly into config.json and test analyze
+    const cfgPath = path.join(dir, 'config.json')
+    const rawCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+    rawCfg.mention.targets[0].taste = {
+      like: ['后摇', '器乐'],
+      artists: ['Mono', 'Toe'],
+      dislike: ['DJ'],
+      favAlbumsSample: [{ id: 10, mid: 'm10', name: 'Hymn', singer: 'Mono' }],
+    }
+    rawCfg.mention.targets[1].taste = {
+      like: ['器乐', '爵士'],
+      artists: ['Nujabes'],
+      dislike: ['喊麦'],
+      favAlbumsSample: [{ id: 10, mid: 'm10', name: 'Hymn', singer: 'Mono' }],
+    }
+    fs.writeFileSync(cfgPath, JSON.stringify(rawCfg, null, 2))
+
+    const selAll = runCli(['mention', 'select', 'all'], dir)
+    assert.equal(selAll.ok, true)
+    assert.equal(selAll.summary.mode, 'multi')
+    assert.equal(selAll.summary.selectedCount, 2)
+
+    const analyzed = runCli(['mention', 'analyze'], dir)
+    assert.equal(analyzed.ok, true)
+    assert.equal(analyzed.mode, 'multi')
+    assert.deepEqual(analyzed.shared.commonLikes.map((x) => x.tag), ['器乐'])
+    assert.deepEqual(analyzed.shared.commonArtists.map((x) => x.name), ['Mono'])
+    assert.equal(analyzed.shared.commonAlbums.length, 1)
+
+    // Multi-@ dry-run attaches both handles & AtList
+    const multiDry = runCli([
+      'comment', '--type', 'album', '--id', '888', '--mid', 'm888',
+      '--title', 'Album Multi', '--content', '这张器乐氛围你们都会喜欢。',
+    ], dir)
+    assert.equal(multiDry.ok, true)
+    assert.equal(multiDry.dryRun, true)
+    assert.match(multiDry.content, /^@好友A @好友B /)
+    assert.deepEqual(multiDry.atList, [
+      { T: 0, S: 0, E: 3, ID: 'euinA' },
+      { T: 0, S: 5, E: 8, ID: 'euinB' },
+    ])
+
+    // Switch to single @好友B -> only @好友B
+    const selB = runCli(['mention', 'select', '好友B'], dir)
+    assert.equal(selB.summary.mode, 'single')
+    const singleDry = runCli([
+      'comment', '--type', 'album', '--id', '889', '--mid', 'm889',
+      '--title', 'Album Single', '--content', '这张单独推给你听听。',
+    ], dir)
+    assert.match(singleDry.content, /^@好友B /)
+    assert.deepEqual(singleDry.atList, [{ T: 0, S: 0, E: 3, ID: 'euinB' }])
+
+    // Clear selection -> no @ prefix
+    runCli(['mention', 'select', 'none'], dir)
+    const noneDry = runCli([
+      'comment', '--type', 'album', '--id', '890', '--mid', 'm890',
+      '--title', 'Album None', '--content', '纯个人听后感。',
+    ], dir)
+    assert.equal(noneDry.content, '纯个人听后感。')
+    assert.deepEqual(noneDry.atList, [])
+
+    // Remove target
+    const rem = runCli(['mention', 'remove', '--id', 'euinA'], dir)
+    assert.equal(rem.ok, true)
+    const listed = runCli(['mention', 'list'], dir)
+    assert.equal(listed.targets.length, 1)
+    assert.equal(listed.targets[0].id, 'euinB')
+
+    // Persona set & get + schedule show injects persona
+    const setP = runCli(['persona', 'set', '--text', '高冷克制，末尾落款 #DemoTag'], dir)
+    assert.equal(setP.ok, true)
+    const getP = runCli(['persona'], dir)
+    assert.equal(getP.exists, true)
+    assert.equal(getP.persona, '高冷克制，末尾落款 #DemoTag')
+    const sched = runCli(['schedule', 'show'], dir)
+    assert.match(sched.meta.promptPreview, /专属乐评人设/)
+    assert.match(sched.meta.promptPreview, /#DemoTag/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

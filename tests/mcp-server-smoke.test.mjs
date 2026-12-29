@@ -51,6 +51,8 @@ test('MCP App server exposes ui:// resource, entrypoints, and app-only state too
       QQM_AI_DATA_DIR: tmpDir,
       QQM_AI_CONFIG: path.join(tmpDir, 'config.json'),
       QQM_SIDECAR_DIR: tmpDir,
+      ANTIGRAVITY_LS_ADDRESS: '',
+      ANTIGRAVITY_CSRF_TOKEN: '',
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   })
@@ -109,17 +111,38 @@ test('MCP App server exposes ui:// resource, entrypoints, and app-only state too
       name: 'app_save_schedule',
       arguments: {
         schedule: { enabled: true, times: ['09:15', '21:40'], days: [1, 2, 3, 4, 5], mode: 'revisit_fav' },
+        trigger: { targetMode: 'workspace_new', projectId: 'proj-abc', model: 'pro', reuseConversation: true },
       },
     })
     assert.equal(callSaveSched.result.structuredContent.ok, true)
     assert.equal(callSaveSched.result.structuredContent.config.schedule.enabled, true)
     assert.deepEqual(callSaveSched.result.structuredContent.config.schedule.times, ['09:15', '21:40'])
     assert.equal(callSaveSched.result.structuredContent.config.schedule.mode, 'revisit_fav')
+    assert.equal(callSaveSched.result.structuredContent.config.trigger.targetMode, 'workspace_new')
+    assert.equal(callSaveSched.result.structuredContent.config.trigger.projectId, 'proj-abc')
+    assert.equal(callSaveSched.result.structuredContent.config.trigger.model, 'pro')
+
+    const wsTool = toolsList.result.tools.find((t) => t.name === 'app_list_workspaces')
+    assert.ok(wsTool)
+    assert.deepEqual(wsTool._meta?.ui?.visibility, ['app'])
+    const wsRes = await rpc.send('tools/call', { name: 'app_list_workspaces', arguments: {} })
+    assert.equal(wsRes.result.structuredContent.ok, true)
+    assert.equal(wsRes.result.structuredContent.available, false)
 
     const claim1 = await rpc.send('tools/call', { name: 'app_claim_schedule_slot', arguments: { slot: '2026-12-29 21:40' } })
     assert.equal(claim1.result.structuredContent.claimed, true)
     const claim2 = await rpc.send('tools/call', { name: 'app_claim_schedule_slot', arguments: { slot: '2026-12-29 21:40' } })
     assert.equal(claim2.result.structuredContent.claimed, false)
+
+    const trigTool = toolsList.result.tools.find((t) => t.name === 'app_trigger_agent_run')
+    assert.ok(trigTool)
+    assert.deepEqual(trigTool._meta?.ui?.visibility, ['app'])
+    const trigFallback = await rpc.send('tools/call', {
+      name: 'app_trigger_agent_run',
+      arguments: { prompt: 'test prompt' },
+    })
+    assert.equal(trigFallback.result.structuredContent.ok, false)
+    assert.equal(trigFallback.result.structuredContent.fallbackCopy, true)
 
     const callSave = await rpc.send('tools/call', {
       name: 'app_save_config',
@@ -136,6 +159,66 @@ test('MCP App server exposes ui:// resource, entrypoints, and app-only state too
     assert.equal(callSave.result.structuredContent.config.mention.enabled, true)
     assert.equal(callSave.result.structuredContent.config.mention.name, '乐迷A')
     assert.equal(callSave.result.structuredContent.config.risk.minGapMs, 1000)
+    assert.equal(callSave.result.structuredContent.mentionSummary.mode, 'single')
+
+    // Multi-target roster save returns shared taste summary
+    const multiSave = await rpc.send('tools/call', {
+      name: 'app_save_config',
+      arguments: {
+        config: {
+          mention: {
+            enabled: true,
+            position: 'suffix',
+            targets: [
+              { id: 'u1', name: '乐迷A', uid: 'u1', taste: { like: ['City Pop', '爵士'], artists: ['山下达郎'] } },
+              { id: 'u2', name: '乐迷B', uid: 'u2', taste: { like: ['City Pop', '摇滚'], artists: ['山下达郎'] } },
+            ],
+            selectedIds: ['u1', 'u2'],
+          },
+        },
+      },
+    })
+    const mRes = multiSave.result.structuredContent
+    assert.equal(mRes.ok, true)
+    assert.equal(mRes.mentionSummary.mode, 'multi')
+    assert.equal(mRes.mentionSummary.selectedCount, 2)
+    assert.deepEqual(mRes.mentionSummary.shared.commonLikes.map((x) => x.tag), ['City Pop'])
+    assert.deepEqual(mRes.mentionSummary.shared.commonArtists.map((x) => x.name), ['山下达郎'])
+    assert.equal(mRes.config.mention.name, '乐迷A，乐迷B')
+
+    const panelMulti = await rpc.send('tools/call', { name: 'open_qqmusic_panel', arguments: { tab: 'settings' } })
+    assert.equal(panelMulti.result.structuredContent.mentionSummary.mode, 'multi')
+    assert.match(resRead.result.contents[0].text, /shared-box/)
+    assert.match(resRead.result.contents[0].text, /target-item/)
+
+    const diggerTool = toolsList.result.tools.find((t) => t.name === 'app_digger_scan')
+    assert.ok(diggerTool)
+    assert.deepEqual(diggerTool._meta?.ui?.visibility, ['app'])
+
+    const saveDiggerSched = await rpc.send('tools/call', {
+      name: 'app_save_schedule',
+      arguments: { schedule: { enabled: false, mode: 'digger', times: ['22:15'] } },
+    })
+    assert.equal(saveDiggerSched.result.structuredContent.ok, true)
+    assert.equal(saveDiggerSched.result.structuredContent.config.schedule.mode, 'digger')
+    assert.equal(saveDiggerSched.result.structuredContent.config.mention.taste.recommendMode, 'digger')
+    assert.match(saveDiggerSched.result.structuredContent.scheduleMeta.promptPreview, /qqm digger/)
+
+    const savePersona = await rpc.send('tools/call', {
+      name: 'app_save_persona',
+      arguments: { text: '冷静克制，结尾署名 — 测试人设' },
+    })
+    assert.equal(savePersona.result.structuredContent.ok, true)
+    assert.match(savePersona.result.structuredContent.scheduleMeta.promptPreview, /专属乐评人设/)
+    assert.match(savePersona.result.structuredContent.scheduleMeta.promptPreview, /测试人设/)
+
+    const saveHighQuota = await rpc.send('tools/call', {
+      name: 'app_save_config',
+      arguments: { config: { comment: { dailyLimit: 12 } } },
+    })
+    assert.equal(saveHighQuota.result.structuredContent.config.comment.dailyLimit, 12)
+    assert.equal(saveHighQuota.result.structuredContent.config.risk.writeDaily, 12)
+    assert.equal(saveHighQuota.result.structuredContent.config.risk.writeHourly, 12)
   } finally {
     child.kill()
     fs.rmSync(tmpDir, { recursive: true, force: true })

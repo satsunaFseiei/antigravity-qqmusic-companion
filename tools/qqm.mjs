@@ -28,8 +28,10 @@ import {
   diaryPrivatePath,
   diaryPublicPath,
   logPath,
+  personaPath,
 } from './lib/paths.mjs'
-import { applyMention, buildAtList, readConfig, sanitizeConfig, setConfigKey, summarizeMentionAlbums, writeConfig } from './lib/config.mjs'
+import { applyMention, analyzeSharedTaste, buildAtList, computeMentionSummary, getSelectedMentionTargets, readConfig, readPersona, sanitizeConfig, setConfigKey, summarizeMentionAlbums, writeConfig, writePersona } from './lib/config.mjs'
+import { buildDiggerSeeds, DIGGER_DEFAULTS, rankDiggerCandidates } from './lib/digger.mjs'
 import { getScheduleMeta, syncScheduleSidecar } from './lib/schedule.mjs'
 import { fetchMentionAlbumsPaginated, parseCacheLimit } from './lib/mention-sync.mjs'
 import { resolvePythonBridge } from './lib/runtime.mjs'
@@ -220,9 +222,142 @@ async function main() {
       return
     }
 
+    if (cmd === 'mention') {
+      const sub = pos[1] || 'list'
+      const cfg = readConfig()
+      const targets = Array.isArray(cfg.mention?.targets) ? [...cfg.mention.targets] : []
+      const selectedIds = Array.isArray(cfg.mention?.selectedIds) ? [...cfg.mention.selectedIds] : []
+
+      if (sub === 'list') {
+        out({
+          ok: true,
+          enabled: Boolean(cfg.mention?.enabled),
+          position: cfg.mention?.position || 'prefix',
+          selectedIds,
+          targets,
+          summary: computeMentionSummary(cfg.mention),
+        })
+        return
+      }
+
+      if (sub === 'add') {
+        const cleanName = String(flags.name || '').replace(/^@+/, '').trim()
+        const cleanUid = String(flags.uid || '').trim()
+        if (!cleanName && !cleanUid) {
+          out({ ok: false, error: '请提供 --name 或 --uid' }, 1)
+          return
+        }
+        const existingIdx = targets.findIndex((t) =>
+          (cleanUid && t.uid === cleanUid) || (cleanName && t.name === cleanName),
+        )
+        let targetId
+        if (existingIdx >= 0) {
+          const cur = targets[existingIdx]
+          targets[existingIdx] = {
+            ...cur,
+            name: cleanName || cur.name,
+            uid: cleanUid || cur.uid,
+          }
+          targetId = cur.id
+        } else {
+          targetId = cleanUid || `name:${cleanName}`
+          let suffix = 2
+          while (targets.some((t) => t.id === targetId)) targetId = `${cleanUid || `name:${cleanName}`}_${suffix++}`
+          targets.push({ id: targetId, name: cleanName || cleanUid, uid: cleanUid })
+        }
+        const nextSel = [...selectedIds]
+        if ((flags.select || targets.length === 1) && !nextSel.includes(targetId)) {
+          nextSel.push(targetId)
+        }
+        const next = sanitizeConfig({
+          ...cfg,
+          mention: { ...(cfg.mention || {}), targets, selectedIds: nextSel },
+        })
+        writeConfig(next)
+        out({
+          ok: true,
+          target: next.mention.targets.find((t) => t.id === targetId),
+          summary: computeMentionSummary(next.mention),
+        })
+        return
+      }
+
+      if (sub === 'remove' || sub === 'del') {
+        const key = String(flags.id || pos[2] || flags.name || flags.uid || '').replace(/^@+/, '').trim()
+        if (!key) { out({ ok: false, error: '请提供要删除的 --id / 昵称 / encryptUin' }, 1); return }
+        const remain = targets.filter((t) => t.id !== key && t.uid !== key && t.name !== key)
+        if (remain.length === targets.length) {
+          out({ ok: false, error: `未找到 @ 对象：${key}` }, 1)
+          return
+        }
+        const remainIds = new Set(remain.map((t) => t.id))
+        const next = sanitizeConfig({
+          ...cfg,
+          mention: { ...(cfg.mention || {}), targets: remain, selectedIds: selectedIds.filter((id) => remainIds.has(id)) },
+        })
+        writeConfig(next)
+        out({ ok: true, summary: computeMentionSummary(next.mention) })
+        return
+      }
+
+      if (sub === 'select') {
+        const raw = String(flags.ids || pos[2] || '').trim()
+        if (!raw) { out({ ok: false, error: '请提供要勾选的 id/昵称列表（逗号分隔）或 all / none' }, 1); return }
+        let nextSel = []
+        if (raw.toLowerCase() === 'all') {
+          nextSel = targets.map((t) => t.id)
+        } else if (raw.toLowerCase() === 'none') {
+          nextSel = []
+        } else {
+          for (const tok of raw.split(/[,，\s]+/).map((s) => s.replace(/^@+/, '').trim()).filter(Boolean)) {
+            const hit = targets.find((t) => t.id === tok || t.uid === tok || t.name === tok)
+            if (hit && !nextSel.includes(hit.id)) nextSel.push(hit.id)
+          }
+        }
+        const next = sanitizeConfig({
+          ...cfg,
+          mention: {
+            ...(cfg.mention || {}),
+            enabled: flags.enable !== undefined ? Boolean(flags.enable) : cfg.mention?.enabled,
+            targets,
+            selectedIds: nextSel,
+          },
+        })
+        writeConfig(next)
+        out({ ok: true, selectedIds: next.mention.selectedIds, summary: computeMentionSummary(next.mention) })
+        return
+      }
+
+      if (sub === 'analyze') {
+        const rawIds = String(flags.ids || '').trim()
+        let chosen
+        if (rawIds) {
+          chosen = []
+          for (const tok of rawIds.split(/[,，\s]+/).map((s) => s.replace(/^@+/, '').trim()).filter(Boolean)) {
+            const hit = targets.find((t) => t.id === tok || t.uid === tok || t.name === tok)
+            if (hit && !chosen.includes(hit)) chosen.push(hit)
+          }
+        } else {
+          chosen = getSelectedMentionTargets(cfg.mention)
+        }
+        const shared = chosen.length >= 2 ? analyzeSharedTaste(chosen, cfg.mention?.taste?.recommendMode) : null
+        out({
+          ok: true,
+          mode: chosen.length >= 2 ? 'multi' : chosen.length === 1 ? 'single' : 'none',
+          targets: chosen.map((t) => ({ id: t.id, name: t.name, uid: t.uid, favAlbumTotal: t.taste?.favAlbumTotal || 0, like: t.taste?.like || [], artists: t.taste?.artists || [] })),
+          shared,
+        })
+        return
+      }
+
+      out({ ok: false, error: `未知 mention 子命令：${sub}` }, 1)
+      return
+    }
+
     if (cmd === 'user-albums') {
       const cfg = readConfig()
-      const firstUid = String(cfg.mention?.uid || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)[0] || ''
+      const selected = getSelectedMentionTargets(cfg.mention)
+      const firstUid = selected.find((t) => t.uid)?.uid || String(cfg.mention?.uid || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)[0] || ''
       const euin = String(flags.euin || pos[1] || firstUid).trim()
       if (!euin) { out({ ok: false, error: '请提供 --euin（或先在配置里设置 mention.uid）' }, 1); return }
       const page = String(flags.page || 1)
@@ -238,39 +373,78 @@ async function main() {
 
     if (cmd === 'mention-sync') {
       const cfg = readConfig()
-      const firstUid = String(cfg.mention?.uid || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)[0] || ''
-      const euin = String(flags.euin || pos[1] || firstUid).trim()
-      if (!euin) { out({ ok: false, error: '请提供 --euin（或先在配置里设置 mention.uid）' }, 1); return }
+      const targets = Array.isArray(cfg.mention?.targets) ? [...cfg.mention.targets] : []
+      const selectedIds = Array.isArray(cfg.mention?.selectedIds) ? [...cfg.mention.selectedIds] : []
+      const wantId = String(flags.id || '').trim()
+      const wantEuin = String(flags.euin || (pos[1] && pos[1] !== 'all' ? pos[1] : '') || '').trim()
       const limit = parseCacheLimit(flags.limit ?? flags.num, cfg.mention?.taste?.cacheLimit ?? 30)
-      const res = await fetchMentionAlbumsPaginated({
-        euin,
-        limit,
-        accountKey: acct,
-        runBridge,
-        trafficGuard: defaultTrafficGuard,
-      })
-      if (!res.ok) { out(res, 1); return }
-      const prevTotal = cfg.mention?.taste?.favAlbumTotal || 0
-      const totalToSave = limit === 0 ? prevTotal : (res.total || prevTotal)
-      const nextTaste = summarizeMentionAlbums(res.albums || [], totalToSave, cfg.mention?.taste || {}, limit)
+
+      let syncList = []
+      if (wantId || wantEuin) {
+        const hit = targets.find((t) => (wantId && t.id === wantId) || (wantEuin && t.uid === wantEuin))
+        if (hit) syncList = [{ target: hit, euin: wantEuin || hit.uid }]
+        else if (wantEuin) syncList = [{ target: null, euin: wantEuin }]
+      } else {
+        const selectedWithUid = targets.filter((t) => selectedIds.includes(t.id) && t.uid)
+        syncList = selectedWithUid.map((t) => ({ target: t, euin: t.uid }))
+      }
+
+      if (!syncList.length) {
+        out({ ok: false, error: '请提供 --euin / --id，或先添加并勾选带有 encryptUin 的 @ 对象' }, 1)
+        return
+      }
+
+      const syncedTargets = []
+      const warnings = []
+      for (const item of syncList) {
+        const res = await fetchMentionAlbumsPaginated({
+          euin: item.euin,
+          limit,
+          accountKey: acct,
+          runBridge,
+          trafficGuard: defaultTrafficGuard,
+        })
+        if (!res.ok) {
+          if (syncList.length === 1) { out(res, 1); return }
+          warnings.push(`@${item.target?.name || item.euin}：${res.error || '同步失败'}`)
+          continue
+        }
+        if (res.partialWarning) warnings.push(`@${item.target?.name || item.euin}：${res.partialWarning}`)
+        const prevTaste = item.target?.taste || cfg.mention?.taste || {}
+        const prevTotal = prevTaste.favAlbumTotal || 0
+        const totalToSave = limit === 0 ? prevTotal : (res.total || prevTotal)
+        const nextTaste = summarizeMentionAlbums(res.albums || [], totalToSave, prevTaste, limit)
+        if (item.target) {
+          const idx = targets.findIndex((x) => x.id === item.target.id)
+          if (idx >= 0) targets[idx] = { ...targets[idx], taste: nextTaste }
+        } else {
+          targets.push({ id: item.euin, name: item.euin, uid: item.euin, taste: nextTaste })
+          if (!selectedIds.includes(item.euin)) selectedIds.push(item.euin)
+        }
+        syncedTargets.push({ id: item.target?.id || item.euin, name: item.target?.name || item.euin, uid: item.euin, total: nextTaste.favAlbumTotal, syncedCount: nextTaste.favAlbumsSample.length })
+      }
+
+      if (!syncedTargets.length) {
+        out({ ok: false, error: warnings.join('；') || '同步收藏失败' }, 1)
+        return
+      }
+
       const next = sanitizeConfig({
         ...cfg,
-        mention: { ...(cfg.mention || {}), taste: nextTaste },
+        mention: { ...(cfg.mention || {}), targets, selectedIds },
       })
       writeConfig(next)
       appendLog({
         kind: 'mention-taste-synced',
-        note: `${next.mention.name || euin} · ${nextTaste.favAlbumTotal} 张收藏（缓存 ${nextTaste.favAlbumsSample.length} 张）`,
+        note: syncedTargets.map((s) => `@${s.name}(${s.total}张)`).join('、'),
       })
       out({
         ok: true,
-        encryptUin: euin,
         limit,
-        total: nextTaste.favAlbumTotal,
-        syncedCount: nextTaste.favAlbumsSample.length,
-        pagesFetched: res.pagesFetched,
-        partialWarning: res.partialWarning || null,
-        taste: nextTaste,
+        syncedTargets,
+        partialWarning: warnings.length ? warnings.join('；') : null,
+        summary: computeMentionSummary(next.mention),
+        taste: next.mention.taste,
       })
       return
     }
@@ -360,6 +534,81 @@ async function main() {
       return
     }
 
+    if (cmd === 'singer-similar') {
+      const args = []
+      if (flags.mid) args.push('--mid', String(flags.mid))
+      if (flags.keyword || pos[1]) args.push('--keyword', String(flags.keyword || pos[1]))
+      args.push('--num', String(flags.num || 10))
+      const res = await defaultTrafficGuard.runGuarded({
+        kind: 'read',
+        accountKey: acct,
+        fn: () => runBridge('singer-similar', args),
+      })
+      out(res, res.ok ? 0 : 1)
+      return
+    }
+
+    if (cmd === 'singer-albums') {
+      const mid = String(flags.mid || pos[1] || '').trim()
+      if (!mid) { out({ ok: false, error: '请提供歌手 --mid' }, 1); return }
+      const res = await defaultTrafficGuard.runGuarded({
+        kind: 'read',
+        accountKey: acct,
+        fn: () => runBridge('singer-albums', [
+          '--mid', mid,
+          '--page', String(flags.page || 1),
+          '--num', String(flags.num || 15),
+          '--filter', String(flags.filter || 'all'),
+        ]),
+      })
+      out(res, res.ok ? 0 : 1)
+      return
+    }
+
+    if (cmd === 'digger') {
+      const cfg = readConfig()
+      let diaryText = ''
+      try { diaryText = fs.readFileSync(diaryPublicPath, 'utf8') } catch {}
+      const mentionSummary = computeMentionSummary(cfg.mention)
+      const seedOpts = {
+        keyword: String(flags.seed || flags.keyword || ''),
+        artists: String(flags.artists || flags.artist || ''),
+        diaryText,
+        minComments: flags['min-comments'] ?? DIGGER_DEFAULTS.minComments,
+        maxComments: flags['max-comments'] ?? DIGGER_DEFAULTS.maxComments,
+        minTracks: flags['min-tracks'] ?? DIGGER_DEFAULTS.minTracks,
+      }
+      const seeds = buildDiggerSeeds(cfg, mentionSummary, seedOpts)
+      const bridgeArgs = [
+        '--seeds', seeds.styleSeeds.join(','),
+        '--artists', seeds.artistSeeds.join(','),
+        '--page', String(flags.page || DIGGER_DEFAULTS.deepPage),
+        '--limit', String(flags.limit || DIGGER_DEFAULTS.candidateLimit),
+        '--min-comments', String(seedOpts.minComments),
+        '--max-comments', String(seedOpts.maxComments),
+        '--min-tracks', String(seedOpts.minTracks),
+        '--exclude-ids', seeds.excludeIds.join(','),
+      ]
+      const res = await defaultTrafficGuard.runGuarded({
+        kind: 'read',
+        accountKey: acct,
+        fn: () => runBridge('digger-scan', bridgeArgs, { timeoutMs: 90_000 }),
+      })
+      if (!res.ok) {
+        out(res, 1)
+        return
+      }
+      const ranked = rankDiggerCandidates(res.candidates || [], cfg, mentionSummary, seedOpts)
+      out({
+        ...ranked,
+        similarArtistsUsed: res.similarArtistsUsed || [],
+        searchedSeeds: res.searchedSeeds || seeds.styleSeeds,
+        scannedCount: res.scannedCount || 0,
+        bridgeStats: res.filteredStats || {},
+      })
+      return
+    }
+
     if (cmd === 'taste') {
       const num = String(flags.num || 15)
       const res = await defaultTrafficGuard.runGuarded({
@@ -428,6 +677,23 @@ async function main() {
 
       const res = await postCommentDirect({ bizType, bizId, content, replyId, atList, title: flags.title || '', acct })
       out(res, res.ok ? 0 : 1)
+      return
+    }
+
+    if (cmd === 'persona') {
+      const sub = pos[1] || 'get'
+      if (sub === 'set') {
+        const text = String(flags.text ?? pos.slice(2).join(' ') ?? '')
+        if (text.length > 20_000) { out({ ok: false, error: '人设正文超过 20000 字上限' }, 1); return }
+        writePersona(text)
+        const cfg = readConfig()
+        const meta = getScheduleMeta(cfg)
+        if (meta.sidecarExists) syncScheduleSidecar(cfg)
+        out({ ok: true, path: personaPath, bytes: Buffer.byteLength(text, 'utf8'), persona: text })
+        return
+      }
+      const persona = readPersona(personaPath, 20_000)
+      out({ ok: true, path: personaPath, exists: fs.existsSync(personaPath), persona })
       return
     }
 
@@ -503,7 +769,8 @@ async function main() {
         'whoami [--refresh]',
         'resolve-link <分享链接或文本>',
         'user-albums [--euin <euin>] [--page 1] [--num 30]',
-        'mention-sync [--euin <euin>] [--limit 0|N|all]',
+        'mention list | add --name <昵称> [--uid <euin>] [--select] | remove --id <id> | select <ids|all|none> | analyze',
+        'mention-sync [--id <targetId> | --euin <euin>] [--limit 0|N|all]',
         'schedule show | sync',
         'search --type album|song|songlist|singer --keyword <kw> [--num 10]',
         'album --id <mid_or_id> [--songs 20]',

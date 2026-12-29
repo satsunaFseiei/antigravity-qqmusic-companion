@@ -22,7 +22,8 @@ import {
   qrDirPath,
   qrImagePath,
 } from "../tools/lib/paths.mjs";
-import { applyMention, buildAtList, readConfig, sanitizeConfig, summarizeMentionAlbums, writeConfig } from "../tools/lib/config.mjs";
+import { applyMention, buildAtList, computeMentionSummary, getRecommendModeLabel, normalizeRecommendMode, readConfig, sanitizeConfig, summarizeMentionAlbums, writeConfig } from "../tools/lib/config.mjs";
+import { buildDiggerSeeds, DIGGER_DEFAULTS, rankDiggerCandidates } from "../tools/lib/digger.mjs";
 import { getScheduleMeta, syncScheduleSidecar } from "../tools/lib/schedule.mjs";
 import { fetchMentionAlbumsPaginated, parseCacheLimit } from "../tools/lib/mention-sync.mjs";
 import { resolvePythonBridge } from "../tools/lib/runtime.mjs";
@@ -148,12 +149,16 @@ function buildStateSnapshot() {
   const traffic = defaultTrafficGuard.status(currentAccountKey());
   const quota = todayStats();
   const scheduleMeta = getScheduleMeta(config);
+  const mentionSummary = computeMentionSummary(config.mention);
+  const canCreateConversation = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
   return {
     version: "0.1.0",
     configPath,
     dataDir,
     config,
+    mentionSummary,
     scheduleMeta,
+    canCreateConversation,
     account: config.self || { musicid: 0, name: "", encryptUin: "", loginType: 0 },
     credentials,
     traffic,
@@ -323,6 +328,24 @@ const TOOLS = [
     _meta: APP_ONLY_META,
   },
   {
+    name: "app_digger_scan",
+    title: "Digger 小众淘碟扫描",
+    description: "供控制台 UI 内部调用：结合口味与已选 @ 好友喜好，从相似独立音乐人与深层分页量化挖掘真小众高质量专辑。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        keyword: { type: "string" },
+        artists: { type: "string" },
+        page: { type: "number" },
+        minComments: { type: "number" },
+        maxComments: { type: "number" },
+        minTracks: { type: "number" },
+      },
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
     name: "app_detail",
     title: "查看详情与热评",
     description: "供控制台 UI 内部调用：获取专辑曲目或歌曲歌词及热门评论。",
@@ -388,11 +411,13 @@ const TOOLS = [
   {
     name: "app_sync_mention_taste",
     title: "同步 @ 指定人公开收藏专辑喜好",
-    description: "供控制台 UI 内部调用：拉取对方公开收藏专辑并记住喜好摘要与样本（limit: 0=清空缓存, -1=全部, 1..2000=指定张数）。",
+    description: "供控制台 UI 内部调用：拉取单个或所有已勾选好友的公开收藏专辑并更新喜好摘要（limit: 0=清空缓存, -1=全部, 1..2000=指定张数）。",
     inputSchema: {
       type: "object",
       properties: {
         euin: { type: "string" },
+        targetId: { type: "string" },
+        syncAll: { type: "boolean" },
         num: { type: "number" },
         limit: { type: "number" },
       },
@@ -403,11 +428,12 @@ const TOOLS = [
   {
     name: "app_save_schedule",
     title: "保存并同步自定义定时触发",
-    description: "供控制台 UI 内部调用：保存自定义时间点/星期/模式到配置并同步生成 Antigravity 定时自动化 sidecar.json（不自动启用）。",
+    description: "供控制台 UI 内部调用：保存自定义时间点/星期/模式与触发目标配置并同步生成 Antigravity 定时自动化 sidecar.json（不自动启用）。",
     inputSchema: {
       type: "object",
       properties: {
         schedule: { type: "object" },
+        trigger: { type: "object" },
       },
       required: ["schedule"],
       additionalProperties: false,
@@ -424,6 +450,30 @@ const TOOLS = [
         slot: { type: "string" },
       },
       required: ["slot"],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_list_workspaces",
+    title: "列出可用工作空间/项目与对话",
+    description: "供控制台 UI 内部调用：查询本地 Antigravity 最近对话并聚合可用 projectId 列表。",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_trigger_agent_run",
+    title: "在全屏视图或指定工作空间触发逛歌对话",
+    description: "供控制台 UI 内部调用：通过本地 ConversationService 在指定工作空间/项目（或默认）创建新对话并自动开始执行任务。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string" },
+        title: { type: "string" },
+        projectId: { type: "string" },
+        model: { type: "string" },
+      },
+      required: ["prompt"],
       additionalProperties: false,
     },
     _meta: APP_ONLY_META,
@@ -495,21 +545,52 @@ function createServer() {
       if (name === "app_save_config") {
         const cur = readConfig();
         const incomingMention = args.config?.mention || {};
+        const nextMention = { ...cur.mention, ...incomingMention };
+
+        if (!Array.isArray(incomingMention.targets)) {
+          if (incomingMention.name !== undefined || incomingMention.uid !== undefined) {
+            delete nextMention.targets;
+            delete nextMention.selectedIds;
+          } else if (Array.isArray(cur.mention?.targets) && cur.mention.targets.length > 0) {
+            const selSet = new Set(Array.isArray(incomingMention.selectedIds) ? incomingMention.selectedIds : (cur.mention?.selectedIds || []));
+            const selectedBefore = cur.mention.targets.filter((t) => selSet.has(t.id));
+            if (incomingMention.taste && typeof incomingMention.taste === "object") {
+              if (selectedBefore.length === 1) {
+                nextMention.targets = cur.mention.targets.map((t) =>
+                  t.id === selectedBefore[0].id
+                    ? { ...t, taste: { ...(t.taste || {}), ...incomingMention.taste } }
+                    : t,
+                );
+              } else if (incomingMention.taste.recommendMode) {
+                nextMention.targets = cur.mention.targets.map((t) =>
+                  selSet.has(t.id)
+                    ? { ...t, taste: { ...(t.taste || {}), recommendMode: incomingMention.taste.recommendMode } }
+                    : t,
+                );
+              }
+            }
+          }
+        }
+        if (incomingMention.taste) {
+          nextMention.taste = { ...(cur.mention?.taste || {}), ...incomingMention.taste };
+        }
+
+        const incomingRisk = { ...(args.config?.risk || {}) };
+        if (args.config?.comment?.dailyLimit !== undefined) {
+          const dl = Math.max(0, Math.min(20, Math.floor(Number(args.config.comment.dailyLimit) || 0)));
+          if (incomingRisk.writeDaily === undefined) incomingRisk.writeDaily = Math.max(1, dl);
+          if (incomingRisk.writeHourly === undefined) incomingRisk.writeHourly = Math.max(1, dl);
+        }
+
         const next = sanitizeConfig({
           ...cur,
           ...(args.config || {}),
           preferences: { ...cur.preferences, ...(args.config?.preferences || {}) },
           comment: { ...cur.comment, ...(args.config?.comment || {}) },
-          mention: {
-            ...cur.mention,
-            ...incomingMention,
-            taste: {
-              ...(cur.mention?.taste || {}),
-              ...(incomingMention.taste || {}),
-            },
-          },
+          mention: nextMention,
           schedule: { ...cur.schedule, ...(args.config?.schedule || {}) },
-          risk: { ...cur.risk, ...(args.config?.risk || {}) },
+          trigger: { ...(cur.trigger || {}), ...(args.config?.trigger || {}) },
+          risk: { ...cur.risk, ...incomingRisk },
           self: cur.self, // account metadata is managed by login flow only
         });
         writeConfig(next);
@@ -517,7 +598,7 @@ function createServer() {
         const warns = [];
         if (next.comment.mode === "direct") warns.push("已开启低频直发模式，请留意小号安全。");
         if (next.comment.dailyLimit > 5) warns.push("每日上限 > 5，可能触发平台风控。");
-        return formatResult({ ok: true, config: next, scheduleMeta: getScheduleMeta(next), warn: warns.join(" ") || null });
+        return formatResult({ ok: true, config: next, mentionSummary: computeMentionSummary(next.mention), scheduleMeta: getScheduleMeta(next), warn: warns.join(" ") || null });
       }
 
       if (name === "app_save_persona") {
@@ -526,7 +607,12 @@ function createServer() {
         await fs.mkdir(path.dirname(personaPath), { recursive: true });
         await fs.writeFile(personaPath, text, "utf8");
         try { fsSync.chmodSync(personaPath, 0o600); } catch {}
-        return formatResult({ ok: true, bytes: Buffer.byteLength(text, "utf8") });
+        const cur = readConfig();
+        let scheduleMeta = getScheduleMeta(cur);
+        if (scheduleMeta.sidecarExists || cur.schedule?.enabled) {
+          scheduleMeta = syncScheduleSidecar(cur);
+        }
+        return formatResult({ ok: true, bytes: Buffer.byteLength(text, "utf8"), persona: text, scheduleMeta });
       }
 
       if (name === "app_deps") {
@@ -657,6 +743,46 @@ function createServer() {
         return formatResult(res);
       }
 
+      if (name === "app_digger_scan") {
+        const cur = readConfig();
+        const mentionSummary = computeMentionSummary(cur.mention);
+        const diaryText = readTextSafe(diaryPublicPath, 20_000);
+        const opts = {
+          keyword: String(args.keyword || ""),
+          artists: String(args.artists || ""),
+          diaryText,
+          minComments: args.minComments ?? DIGGER_DEFAULTS.minComments,
+          maxComments: args.maxComments ?? DIGGER_DEFAULTS.maxComments,
+          minTracks: args.minTracks ?? DIGGER_DEFAULTS.minTracks,
+        };
+        const seeds = buildDiggerSeeds(cur, mentionSummary, opts);
+        const bridgeArgs = [
+          "--seeds", seeds.styleSeeds.join(","),
+          "--artists", seeds.artistSeeds.join(","),
+          "--page", String(Math.max(1, Math.min(10, Number(args.page) || DIGGER_DEFAULTS.deepPage))),
+          "--limit", String(DIGGER_DEFAULTS.candidateLimit),
+          "--min-comments", String(opts.minComments),
+          "--max-comments", String(opts.maxComments),
+          "--min-tracks", String(opts.minTracks),
+          "--exclude-ids", seeds.excludeIds.join(","),
+        ];
+        const res = await defaultTrafficGuard.runGuarded({
+          kind: "read",
+          accountKey: acct,
+          fn: () => runBridge("digger-scan", bridgeArgs, { timeoutMs: 90_000 }),
+        });
+        if (!res.ok) return formatResult(res);
+        const ranked = rankDiggerCandidates(res.candidates || [], cur, mentionSummary, opts);
+        return formatResult({
+          ...ranked,
+          items: ranked.picks,
+          similarArtistsUsed: res.similarArtistsUsed || [],
+          searchedSeeds: res.searchedSeeds || seeds.styleSeeds,
+          scannedCount: res.scannedCount || 0,
+          bridgeStats: res.filteredStats || {},
+        });
+      }
+
       if (name === "app_detail") {
         const kind = args.kind === "song" ? "song" : "album";
         const detail = await defaultTrafficGuard.runGuarded({
@@ -781,41 +907,104 @@ function createServer() {
 
       if (name === "app_sync_mention_taste") {
         const cfg = readConfig();
-        const firstUid = String(cfg.mention?.uid || "").split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)[0] || "";
-        const euin = String(args.euin || firstUid).trim();
-        if (!euin) {
-          return formatResult({ ok: false, error: "请先在「评论 @ 指定人」中解析或填写对方 encryptUin。" });
-        }
+        const targets = Array.isArray(cfg.mention?.targets) ? [...cfg.mention.targets] : [];
+        const selectedIds = Array.isArray(cfg.mention?.selectedIds) ? cfg.mention.selectedIds : [];
+        const wantTargetId = String(args.targetId || "").trim();
+        const wantEuin = String(args.euin || "").trim();
         const limit = parseCacheLimit(args.limit ?? args.num, cfg.mention?.taste?.cacheLimit ?? 30);
-        const res = await fetchMentionAlbumsPaginated({
-          euin,
-          limit,
-          accountKey: acct,
-          runBridge,
-          trafficGuard: defaultTrafficGuard,
-        });
-        if (!res.ok) return formatResult(res);
-        const prevTotal = cfg.mention?.taste?.favAlbumTotal || 0;
-        const totalToSave = limit === 0 ? prevTotal : (res.total || prevTotal);
-        const nextTaste = summarizeMentionAlbums(res.albums || [], totalToSave, cfg.mention?.taste || {}, limit);
+
+        let syncList = [];
+        if (wantTargetId || wantEuin) {
+          const hit = targets.find((t) => (wantTargetId && t.id === wantTargetId) || (wantEuin && t.uid === wantEuin));
+          if (hit) {
+            if (!hit.uid && !wantEuin) {
+              return formatResult({ ok: false, error: `@${hit.name} 尚未填写 encryptUin，无法同步收藏。` });
+            }
+            syncList = [{ target: hit, euin: wantEuin || hit.uid }];
+          } else if (wantEuin) {
+            syncList = [{ target: null, euin: wantEuin }];
+          } else {
+            return formatResult({ ok: false, error: "未找到指定的 @ 对象。" });
+          }
+        } else {
+          const selectedWithUid = targets.filter((t) => selectedIds.includes(t.id) && t.uid);
+          if (args.syncAll || selectedWithUid.length > 0) {
+            syncList = selectedWithUid.map((t) => ({ target: t, euin: t.uid }));
+          }
+        }
+
+        if (syncList.length === 0) {
+          return formatResult({ ok: false, error: "请先在「评论 @ 指定人」中添加并勾选带 encryptUin 的好友。" });
+        }
+
+        const syncedTargets = [];
+        const warnings = [];
+        let lastTotal = 0;
+        let lastSyncedCount = 0;
+        let totalPages = 0;
+
+        for (const item of syncList) {
+          const res = await fetchMentionAlbumsPaginated({
+            euin: item.euin,
+            limit,
+            accountKey: acct,
+            runBridge,
+            trafficGuard: defaultTrafficGuard,
+          });
+          if (!res.ok) {
+            if (syncList.length === 1) return formatResult(res);
+            warnings.push(`@${item.target?.name || item.euin}：${res.error || "同步失败"}`);
+            continue;
+          }
+          totalPages += res.pagesFetched || 0;
+          if (res.partialWarning) warnings.push(`@${item.target?.name || item.euin}：${res.partialWarning}`);
+          const prevTaste = item.target?.taste || cfg.mention?.taste || {};
+          const prevTotal = prevTaste.favAlbumTotal || 0;
+          const totalToSave = limit === 0 ? prevTotal : (res.total || prevTotal);
+          const nextTaste = summarizeMentionAlbums(res.albums || [], totalToSave, prevTaste, limit);
+          lastTotal = nextTaste.favAlbumTotal;
+          lastSyncedCount = nextTaste.favAlbumsSample.length;
+          if (item.target) {
+            const idx = targets.findIndex((x) => x.id === item.target.id);
+            if (idx >= 0) targets[idx] = { ...targets[idx], taste: nextTaste };
+          } else {
+            targets.push({ id: item.euin, name: item.euin, uid: item.euin, taste: nextTaste });
+            if (!selectedIds.includes(item.euin)) selectedIds.push(item.euin);
+          }
+          syncedTargets.push({
+            id: item.target?.id || item.euin,
+            name: item.target?.name || item.euin,
+            uid: item.euin,
+            total: nextTaste.favAlbumTotal,
+            syncedCount: nextTaste.favAlbumsSample.length,
+          });
+        }
+
+        if (syncedTargets.length === 0) {
+          return formatResult({ ok: false, error: warnings.join("；") || "同步收藏失败" });
+        }
+
         const next = sanitizeConfig({
           ...cfg,
-          mention: { ...(cfg.mention || {}), taste: nextTaste },
+          mention: { ...(cfg.mention || {}), targets, selectedIds },
         });
         writeConfig(next);
+        const mentionSummary = computeMentionSummary(next.mention);
         appendLog({
           kind: "mention-taste-synced",
-          note: `${next.mention.name || euin} · ${nextTaste.favAlbumTotal} 张收藏（缓存 ${nextTaste.favAlbumsSample.length} 张）`,
+          note: syncedTargets.map((s) => `@${s.name}(${s.total}张)`).join("、"),
         });
         return formatResult({
           ok: true,
-          encryptUin: euin,
+          encryptUin: syncedTargets[0].uid,
           limit,
-          total: nextTaste.favAlbumTotal,
-          syncedCount: nextTaste.favAlbumsSample.length,
-          pagesFetched: res.pagesFetched,
-          partialWarning: res.partialWarning || null,
+          total: syncedTargets.length === 1 ? lastTotal : (mentionSummary.shared?.totalFavSum ?? lastTotal),
+          syncedCount: syncedTargets.length === 1 ? lastSyncedCount : (mentionSummary.shared?.unionSampleCount ?? lastSyncedCount),
+          syncedTargets,
+          pagesFetched: totalPages,
+          partialWarning: warnings.length ? warnings.join("；") : null,
           config: next,
+          mentionSummary,
           scheduleMeta: getScheduleMeta(next),
         });
       }
@@ -823,6 +1012,14 @@ function createServer() {
       if (name === "app_save_schedule") {
         const cur = readConfig();
         const incoming = args.schedule && typeof args.schedule === "object" ? args.schedule : {};
+        const incomingTrigger = args.trigger && typeof args.trigger === "object" ? args.trigger : {};
+        const incomingMode = incoming.mode ? normalizeRecommendMode(incoming.mode, cur.schedule?.mode || "discover_new") : null;
+        const curSelSet = new Set(cur.mention?.selectedIds || []);
+        const nextTargets = incomingMode && Array.isArray(cur.mention?.targets) && cur.mention.targets.length > 0
+          ? cur.mention.targets.map((t) =>
+              curSelSet.has(t.id) ? { ...t, taste: { ...(t.taste || {}), recommendMode: incomingMode } } : t,
+            )
+          : cur.mention?.targets;
         const next = sanitizeConfig({
           ...cur,
           schedule: {
@@ -831,11 +1028,16 @@ function createServer() {
             lastTriggeredSlot: cur.schedule?.lastTriggeredSlot || "",
             lastTriggeredAt: cur.schedule?.lastTriggeredAt || "",
           },
+          trigger: {
+            ...(cur.trigger || {}),
+            ...incomingTrigger,
+          },
           mention: {
             ...(cur.mention || {}),
+            ...(nextTargets ? { targets: nextTargets } : {}),
             taste: {
               ...(cur.mention?.taste || {}),
-              ...(incoming.mode ? { recommendMode: incoming.mode === "revisit_fav" ? "revisit_fav" : "discover_new" } : {}),
+              ...(incomingMode ? { recommendMode: incomingMode } : {}),
             },
           },
         });
@@ -843,7 +1045,7 @@ function createServer() {
         const scheduleMeta = syncScheduleSidecar(next);
         appendLog({
           kind: "schedule-saved",
-          note: `${scheduleMeta.daysLabel} ${scheduleMeta.times.join(",")} · ${next.schedule.mode === "revisit_fav" ? "重温收藏专辑" : "推荐新专辑"}`,
+          note: `${scheduleMeta.daysLabel} ${scheduleMeta.times.join(",")} · ${getRecommendModeLabel(next.schedule.mode)}`,
         });
         return formatResult({ ok: true, config: next, scheduleMeta });
       }
@@ -867,6 +1069,117 @@ function createServer() {
         writeConfig(next);
         appendLog({ kind: "schedule-triggered", note: slot });
         return formatResult({ ok: true, claimed: true, config: next });
+      }
+
+      if (name === "app_list_workspaces") {
+        const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+        const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+        if (!lsAddr || !csrf) {
+          return formatResult({ ok: true, available: false, projects: [], conversations: [] });
+        }
+        try {
+          const resp = await fetch(`http://${lsAddr}/product.v1.ConversationService/ListConversations`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Connect-Protocol-Version": "1",
+              "x-antigravity-csrf-token": csrf,
+            },
+            body: JSON.stringify({ pageSize: 30, includeArchived: false }),
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (!resp.ok) {
+            return formatResult({ ok: true, available: false, projects: [], conversations: [], error: `HTTP ${resp.status}` });
+          }
+          const data = await resp.json().catch(() => ({}));
+          const rawList = Array.isArray(data?.conversations) ? data.conversations : [];
+          const projMap = new Map();
+          const conversations = rawList.slice(0, 15).map((c) => {
+            const projectId = String(c?.metadata?.projectId || "").trim();
+            const title = String(c?.annotations?.title || c?.state?.summary || "").trim().slice(0, 48);
+            const id = String(c?.id || "");
+            if (projectId && projectId !== "outside-of-project") {
+              if (!projMap.has(projectId)) {
+                projMap.set(projectId, { projectId, latestTitle: title || projectId.slice(0, 8), count: 1 });
+              } else {
+                projMap.get(projectId).count++;
+              }
+            }
+            return { id, projectId, title: title || id.slice(0, 8) };
+          });
+          return formatResult({
+            ok: true,
+            available: true,
+            projects: [...projMap.values()],
+            conversations,
+          });
+        } catch (err) {
+          return formatResult({ ok: true, available: false, projects: [], conversations: [], error: String(err?.message || err) });
+        }
+      }
+
+      if (name === "app_trigger_agent_run") {
+        const cfg = readConfig();
+        const prompt = String(args.prompt || "").trim();
+        const title = String(args.title || "QQ音乐逛歌与留评").trim();
+        const projectId = String(args.projectId ?? cfg.trigger?.projectId ?? "").trim();
+        const model = ["flash", "pro", "flash_lite"].includes(args.model)
+          ? args.model
+          : (["flash", "pro", "flash_lite"].includes(cfg.trigger?.model) ? cfg.trigger.model : "flash");
+        if (!prompt) return formatResult({ ok: false, fallbackCopy: false, error: "缺少触发指令" });
+        const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+        const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+        if (!lsAddr || !csrf) {
+          return formatResult({
+            ok: false,
+            fallbackCopy: true,
+            prompt,
+            error: "当前视图无法直接新建对话，已为你准备指令文本。",
+          });
+        }
+        try {
+          const reqBody = {
+            title,
+            model,
+            tags: ["qqmusic-companion"],
+            prompt: [{ text: prompt }],
+          };
+          if (projectId && projectId !== "outside-of-project") {
+            reqBody.projectId = projectId;
+          }
+          const resp = await fetch(`http://${lsAddr}/product.v1.ConversationService/CreateConversation`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Connect-Protocol-Version": "1",
+              "x-antigravity-csrf-token": csrf,
+            },
+            body: JSON.stringify(reqBody),
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (!resp.ok) {
+            return formatResult({
+              ok: false,
+              fallbackCopy: true,
+              prompt,
+              error: `新建对话返回 HTTP ${resp.status}`,
+            });
+          }
+          const data = await resp.json().catch(() => ({}));
+          const conversationId = data?.conversation?.id || "";
+          appendLog({
+            kind: "manual-triggered",
+            note: `${title}${projectId ? ` · 项目 ${projectId.slice(0, 8)}` : ""}${conversationId ? ` (${conversationId.slice(0, 8)})` : ""}`,
+          });
+          return formatResult({ ok: true, conversationId, projectId, model, title });
+        } catch (err) {
+          return formatResult({
+            ok: false,
+            fallbackCopy: true,
+            prompt,
+            error: String(err?.message || err),
+          });
+        }
       }
 
       if (name === "app_traffic_resume") {
