@@ -1,0 +1,8 @@
+[project]
+name = "qqmusic-companion-bridge"
+version = "0.1.0"
+description = "Python protocol bridge for Antigravity qqmusic-companion plugin using qqmusic-api-python"
+requires-python = ">=3.11"
+dependencies = [
+    "qqmusic-api-python>=0.9.1",
+]

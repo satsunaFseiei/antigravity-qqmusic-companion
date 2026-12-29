@@ -1,0 +1,12 @@
+{
+  "name": "qqmusic-companion",
+  "displayName": "QQ音乐听歌与留评助手",
+  "version": "0.1.0",
+  "description": "专为 Antigravity 打造的 QQ 音乐原生插件：6 页签可视化控制板、扫码登录、真 AtList @ 提醒、分享短链提取 encryptUin、记住好友收藏喜好（支持 0 到全部缓存）、新专推荐/重温收藏双模式与自定义时间点定时触发。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 QQ音乐控制台",
+    "按我的听歌口味找 2 张值得整专听的专辑，读取热评后写入公开日记",
+    "切换到重温收藏专辑模式，从已记住的好友收藏里挑 2 张旧碟重温"
+  ]
+}
