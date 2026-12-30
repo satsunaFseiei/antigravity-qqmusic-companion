@@ -31,6 +31,7 @@ import { PLUGIN_ROOT, runBridge } from "../tools/lib/bridge.mjs";
 import { defaultTrafficGuard, TrafficError } from "../tools/lib/traffic.mjs";
 import { canCommentTarget, canReplyTarget, recordComment, recordReply, todayStats } from "../tools/lib/quota.mjs";
 import { scanIncomingReplies } from "../tools/lib/reply-scan.mjs";
+import { clearStyleMemory, learnStyleFromMentionAlbums, readStyleMemory, writeStyleMemory } from "../tools/lib/style-learn.mjs";
 import { resolveShareLink } from "../tools/lib/share-link.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -151,6 +152,16 @@ function buildStateSnapshot() {
   const quota = todayStats();
   const scheduleMeta = getScheduleMeta(config);
   const mentionSummary = computeMentionSummary(config.mention);
+  const rawMem = readStyleMemory();
+  const styleMemory = {
+    updatedAt: rawMem.updatedAt,
+    sourceSummary: rawMem.sourceSummary,
+    stats: rawMem.stats,
+    customSummary: rawMem.customSummary,
+    antiAiRules: rawMem.antiAiRules,
+    sampleCount: rawMem.samples.length,
+    previewSamples: rawMem.samples.slice(0, 15),
+  };
   const canCreateConversation = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
   return {
     version: "0.1.0",
@@ -158,6 +169,7 @@ function buildStateSnapshot() {
     dataDir,
     config,
     mentionSummary,
+    styleMemory,
     scheduleMeta,
     canCreateConversation,
     account: config.self || { musicid: 0, name: "", encryptUin: "", loginType: 0 },
@@ -396,6 +408,43 @@ const TOOLS = [
     _meta: APP_ONLY_META,
   },
   {
+    name: "app_learn_style",
+    title: "从收藏评论区学习真人语感",
+    description: "供控制台 UI 内部调用：限流抽样 @ 好友收藏专辑的热评与回复，清洗并保存为专属语感记忆。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        albums: { type: "number" },
+        perAlbum: { type: "number" },
+        reset: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_save_style_summary",
+    title: "保存真人语感提炼总结",
+    description: "供控制台 UI 内部调用：更新 style-memory.json 中的自定义风格总结与去 AI 味规则。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        customSummary: { type: "string" },
+        antiAiRules: { type: "array", items: { type: "string" } },
+      },
+      required: ["customSummary"],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_clear_style_memory",
+    title: "清空真人语感记忆",
+    description: "供控制台 UI 内部调用：清空已学习的评论区语料与统计。",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    _meta: APP_ONLY_META,
+  },
+  {
     name: "app_diary_append",
     title: "写入听歌日记",
     description: "供控制台 UI 内部调用：追加一条公开或私人听歌日记。",
@@ -606,6 +655,7 @@ function createServer() {
           preferences: { ...cur.preferences, ...(args.config?.preferences || {}) },
           comment: { ...cur.comment, ...(args.config?.comment || {}) },
           reply: { ...(cur.reply || {}), ...(args.config?.reply || {}) },
+          styleLearn: { ...(cur.styleLearn || {}), ...(args.config?.styleLearn || {}) },
           mention: nextMention,
           schedule: { ...cur.schedule, ...(args.config?.schedule || {}) },
           trigger: { ...(cur.trigger || {}), ...(args.config?.trigger || {}) },
@@ -913,6 +963,86 @@ function createServer() {
           maxTargets,
         });
         return formatResult({ ...res, quota: todayStats() });
+      }
+
+      if (name === "app_learn_style") {
+        const cur = readConfig();
+        const res = await learnStyleFromMentionAlbums({
+          config: cur,
+          accountKey: acct,
+          runBridge,
+          trafficGuard: defaultTrafficGuard,
+          albumCount: args.albums,
+          commentsPerAlbum: args.perAlbum,
+          reset: Boolean(args.reset),
+        });
+        if (!res.ok) return formatResult(res);
+        appendLog({
+          kind: "style-learned",
+          note: `抽样 ${res.albumsThisRun} 张专辑 · 新增 ${res.keptNew} 条（共 ${res.sampleCount} 条）`,
+        });
+        const meta = getScheduleMeta(cur);
+        if (meta.sidecarExists) syncScheduleSidecar(cur);
+        const rawMem = res.memory;
+        return formatResult({
+          ok: true,
+          albumsThisRun: res.albumsThisRun,
+          rawSeen: res.rawSeen,
+          keptNew: res.keptNew,
+          errors: res.errors,
+          scheduleMeta: getScheduleMeta(cur),
+          styleMemory: {
+            updatedAt: rawMem.updatedAt,
+            sourceSummary: rawMem.sourceSummary,
+            stats: rawMem.stats,
+            customSummary: rawMem.customSummary,
+            antiAiRules: rawMem.antiAiRules,
+            sampleCount: rawMem.samples.length,
+            previewSamples: rawMem.samples.slice(0, 15),
+          },
+        });
+      }
+
+      if (name === "app_save_style_summary") {
+        const cur = readConfig();
+        const mem = readStyleMemory();
+        mem.customSummary = String(args.customSummary ?? "").trim().slice(0, 1000);
+        if (Array.isArray(args.antiAiRules) && args.antiAiRules.length) {
+          mem.antiAiRules = args.antiAiRules.map((s) => String(s).trim()).filter(Boolean).slice(0, 10);
+        }
+        mem.updatedAt = new Date().toISOString();
+        writeStyleMemory(mem);
+        const meta = getScheduleMeta(cur);
+        if (meta.sidecarExists) syncScheduleSidecar(cur);
+        return formatResult({
+          ok: true,
+          scheduleMeta: getScheduleMeta(cur),
+          styleMemory: {
+            updatedAt: mem.updatedAt,
+            sourceSummary: mem.sourceSummary,
+            stats: mem.stats,
+            customSummary: mem.customSummary,
+            antiAiRules: mem.antiAiRules,
+            sampleCount: mem.samples.length,
+            previewSamples: mem.samples.slice(0, 15),
+          },
+        });
+      }
+
+      if (name === "app_clear_style_memory") {
+        const empty = clearStyleMemory();
+        return formatResult({
+          ok: true,
+          styleMemory: {
+            updatedAt: empty.updatedAt,
+            sourceSummary: empty.sourceSummary,
+            stats: empty.stats,
+            customSummary: empty.customSummary,
+            antiAiRules: empty.antiAiRules,
+            sampleCount: 0,
+            previewSamples: [],
+          },
+        });
       }
 
       if (name === "app_diary_append") {

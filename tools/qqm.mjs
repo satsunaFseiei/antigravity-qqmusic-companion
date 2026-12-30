@@ -39,6 +39,13 @@ import { PLUGIN_ROOT, runBridge } from './lib/bridge.mjs'
 import { defaultTrafficGuard, TrafficError } from './lib/traffic.mjs'
 import { canCommentTarget, canReplyTarget, recordComment, recordReply, todayStats } from './lib/quota.mjs'
 import { scanIncomingReplies } from './lib/reply-scan.mjs'
+import {
+  buildStyleMemoryClause,
+  clearStyleMemory,
+  learnStyleFromMentionAlbums,
+  readStyleMemory,
+  writeStyleMemory,
+} from './lib/style-learn.mjs'
 import { resolveShareLink } from './lib/share-link.mjs'
 
 function parseArgs(argv) {
@@ -656,6 +663,81 @@ async function main() {
       return
     }
 
+    if (cmd === 'style') {
+      const sub = pos[1] || 'show'
+      const cfg = readConfig()
+      if (sub === 'show') {
+        const mem = readStyleMemory()
+        out({
+          ok: true,
+          styleLearn: cfg.styleLearn,
+          updatedAt: mem.updatedAt,
+          sourceSummary: mem.sourceSummary,
+          stats: mem.stats,
+          customSummary: mem.customSummary,
+          antiAiRules: mem.antiAiRules,
+          sampleCount: mem.samples.length,
+          previewSamples: mem.samples.slice(0, 15),
+        })
+        return
+      }
+      if (sub === 'learn') {
+        const res = await learnStyleFromMentionAlbums({
+          config: cfg,
+          accountKey: acct,
+          runBridge,
+          trafficGuard: defaultTrafficGuard,
+          albumCount: flags.albums,
+          commentsPerAlbum: flags['per-album'],
+          reset: Boolean(flags.reset),
+        })
+        if (!res.ok) { out(res, 1); return }
+        appendLog({
+          kind: 'style-learned',
+          note: `抽样 ${res.albumsThisRun} 张专辑 · 新增 ${res.keptNew} 条（共 ${res.sampleCount} 条）`,
+        })
+        const meta = getScheduleMeta(cfg)
+        if (meta.sidecarExists) syncScheduleSidecar(cfg)
+        out({
+          ok: true,
+          albumsThisRun: res.albumsThisRun,
+          rawSeen: res.rawSeen,
+          keptNew: res.keptNew,
+          sampleCount: res.sampleCount,
+          stats: res.stats,
+          errors: res.errors,
+          previewSamples: res.memory.samples.slice(0, 10),
+        })
+        return
+      }
+      if (sub === 'prompt') {
+        const mem = readStyleMemory()
+        const override = flags.examples
+          ? { ...(cfg.styleLearn || {}), injectExamples: Number(flags.examples) || 10 }
+          : (cfg.styleLearn || {})
+        out({ ok: true, prompt: buildStyleMemoryClause(mem, override) })
+        return
+      }
+      if (sub === 'summary') {
+        const text = String(flags.text ?? pos.slice(2).join(' ') ?? '').trim()
+        const mem = readStyleMemory()
+        mem.customSummary = text.slice(0, 1000)
+        mem.updatedAt = new Date().toISOString()
+        writeStyleMemory(mem)
+        const meta = getScheduleMeta(cfg)
+        if (meta.sidecarExists) syncScheduleSidecar(cfg)
+        out({ ok: true, customSummary: mem.customSummary })
+        return
+      }
+      if (sub === 'clear') {
+        clearStyleMemory()
+        out({ ok: true, cleared: true })
+        return
+      }
+      out({ ok: false, error: `未知 style 子命令：${sub}` }, 1)
+      return
+    }
+
     if (cmd === 'comment') {
       const cfg = readConfig()
       const bizType = String(flags.type || 'song').toLowerCase()
@@ -821,6 +903,7 @@ async function main() {
         'taste [--num 15]',
         'comments --type song|album|playlist --id <bizId> [--kind hot|new|recommend]',
         'replies-scan [--limit 8]',
+        'style show | learn [--albums 10] [--per-album 15] [--reset] | prompt | summary --text <t> | clear',
         'comment --type song|album|playlist --id <bizId> --content <text> [--reply-id <id>] [--root-id <id>] [--reply-nick <nick>] [--no-mention] [--go]',
         'diary append --kind public|private --text <text> | read --kind public|private',
         'config get | set --key <dot.path> --value <val>',

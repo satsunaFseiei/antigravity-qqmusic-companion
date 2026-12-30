@@ -117,6 +117,34 @@ interface ReplyConfig {
   attachMentionOnReply: boolean;
 }
 
+interface StyleLearnConfig {
+  enabled: boolean;
+  albumSampleCount: number;
+  commentsPerAlbum: number;
+  injectExamples: number;
+  maxReplyChars: number;
+  avoidAiCliches: boolean;
+}
+
+interface StyleMemorySnapshot {
+  updatedAt: string;
+  sourceSummary: { albumsScanned: number; albumNames: string[]; rawSeen: number; keptCount: number; targetNames: string[] };
+  stats: {
+    sampleCount: number;
+    medianLength: number;
+    p25Length: number;
+    p75Length: number;
+    shortRatio: number;
+    multilineRatio: number;
+    punctuationStyle: string;
+    topPhrases: string[];
+  };
+  customSummary: string;
+  antiAiRules: string[];
+  sampleCount: number;
+  previewSamples: Array<{ text: string; kind: string; albumName?: string; singer?: string; praiseNum?: number }>;
+}
+
 interface StateSnapshot {
   version: string;
   configPath: string;
@@ -126,6 +154,7 @@ interface StateSnapshot {
     preferences: { like: string[]; artists: string[]; dislike: string[]; preferKind: "album" | "song" };
     comment: { enabled: boolean; mode: "direct"; dailyLimit: number; dedupDays: number };
     reply?: ReplyConfig;
+    styleLearn?: StyleLearnConfig;
     mention?: {
       enabled: boolean;
       name: string;
@@ -140,6 +169,7 @@ interface StateSnapshot {
     risk: { minGapMs: number; readHourly: number; readDaily: number; writeHourly: number; writeDaily: number; writeGapSec: number };
   };
   mentionSummary?: MentionSummary;
+  styleMemory?: StyleMemorySnapshot;
   scheduleMeta?: ScheduleMeta;
   canCreateConversation?: boolean;
   account: { musicid: number; name: string; encryptUin: string; loginType: number };
@@ -216,6 +246,7 @@ let triggerDraft: TriggerConfig | null = null;
 let workspaceListCache: Array<{ projectId: string; latestTitle: string; count: number }> | null = null;
 let discoverReplyTarget: { id: string; rootId: string; nick: string; content: string } | null = null;
 let replyScanResult: { checkedTargets: number; trackedCount: number; pendingReplies: Array<any>; errors?: Array<any> } | null = null;
+let expandStyleSamples = false;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -320,6 +351,7 @@ function eventLabel(kind: string) {
     "schedule-saved": "同步定时触发",
     "schedule-triggered": "定时自动触发",
     "manual-triggered": "手动触发逛歌",
+    "style-learned": "学习真人语感",
   };
   return map[kind] || kind;
 }
@@ -490,6 +522,31 @@ function buildPersonaClause(): string {
   return `。起草评论与公开日记时必须严格遵循我的【专属乐评人设】（若要求结尾打上专属签名/标签，务必加在评论末尾）：「${p.slice(0, 600)}」（注意：结尾标记请用自然词句如「整专已听。」，避免使用 [xxx · YYYY-MM-DD] 方括号日期模板以免触发平台机审仅自己可见）`;
 }
 
+function buildStyleClauseFromState(): string {
+  const sCfg = state?.config?.styleLearn;
+  if (sCfg && sCfg.enabled === false) return "";
+  const mem = state?.styleMemory;
+  const maxChars = sCfg?.maxReplyChars ?? 45;
+  const parts: string[] = [`字数控制在约 ${Math.min(maxChars, mem?.stats?.p75Length || maxChars)} 字以内（参考上限 ${maxChars} 字）`];
+  if (mem?.stats?.sampleCount) {
+    parts.push(`语料统计（${mem.stats.sampleCount} 条）：中位 ${mem.stats.medianLength} 字，${Math.round(mem.stats.shortRatio * 100)}% 在 40 字内，${mem.stats.punctuationStyle || "口语短句为主"}`);
+  }
+  if (mem?.customSummary) {
+    parts.push(`风格提炼：${mem.customSummary.slice(0, 300)}`);
+  }
+  if (sCfg?.avoidAiCliches !== false && mem?.antiAiRules?.length) {
+    parts.push(`去 AI 味铁律：${mem.antiAiRules.slice(0, 4).join("；")}`);
+  }
+  if (mem?.previewSamples?.length) {
+    const ex = mem.previewSamples
+      .slice(0, 6)
+      .map((s) => `「${String(s.text).replace(/\s+/g, " ").trim().slice(0, 60)}」`)
+      .join(" ");
+    parts.push(`社区真实例句（只学语气与节奏，不照抄）：${ex}`);
+  }
+  return `。请严格遵守【真人语感记忆】：${parts.join("。")}`;
+}
+
 function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: RecommendMode): string {
   const mode = normalizeMode(modeOverride || cfg.mention?.taste?.recommendMode || cfg.schedule?.mode);
   const selected = getSelectedTargets(cfg);
@@ -512,6 +569,7 @@ function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: Recommend
   }
   const clause = buildCommentActionClause(cfg);
   const personaClause = buildPersonaClause();
+  const styleClause = buildStyleClauseFromState();
   const replyCfg = cfg.reply;
   const replyParts: string[] = [];
   if (replyCfg?.enabled) {
@@ -528,7 +586,7 @@ function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: Recommend
     const who = tagsText || "目标好友";
     const multiTip = isMulti ? "（优先挑大家共同收藏或共同常听歌手的旧专）" : "";
     const tasteLine = tasteBits.length ? `（参考喜好：${tasteBits.join("；")}）` : "";
-    return `请用 qqmusic-companion 插件检查状态，进入【重温收藏专辑】模式：从已记住的 ${who} 公开收藏专辑${multiTip}${tasteLine}中挑出 2 张值得重温的旧专（必要时可用 qqm user-albums 翻页），读取热评后把重温推荐写入公开日记${clause}${replyClause}${personaClause}`;
+    return `请用 qqmusic-companion 插件检查状态，进入【重温收藏专辑】模式：从已记住的 ${who} 公开收藏专辑${multiTip}${tasteLine}中挑出 2 张值得重温的旧专（必要时可用 qqm user-albums 翻页），读取热评后把重温推荐写入公开日记${clause}${replyClause}${personaClause}${styleClause}`;
   }
   if (mode === "digger") {
     const refLine = tasteBits.length
@@ -536,7 +594,7 @@ function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: Recommend
         ? `，结合多人（${tagsText}）共同喜好交集（${tasteBits.join("；")}）`
         : `，结合 ${tagsText} 的喜好（${tasteBits.join("；")}）`)
       : "";
-    return `请用 qqmusic-companion 插件检查状态，进入【Digger 淘碟（真小众高质量专辑挖掘）】模式：务必先运行 qqm digger（通过相似独立音乐人裂变与深层分页量化筛碟），按我的口味${refLine}，严格筛选「真正小众且高质量」的专辑（专辑评论数 3~800 条、曲目 ≥ 4 首优先全长专辑、绝不推荐大众爆款/翻唱/DJ拼盘/口水热歌，并避开已收藏与历史日记推荐），挑选 2 张冷门佳作细读曲目、厂牌/流派与乐评，把深度推荐写入公开日记${clause}${replyClause}${personaClause}`;
+    return `请用 qqmusic-companion 插件检查状态，进入【Digger 淘碟（真小众高质量专辑挖掘）】模式：务必先运行 qqm digger（通过相似独立音乐人裂变与深层分页量化筛碟），按我的口味${refLine}，严格筛选「真正小众且高质量」的专辑（专辑评论数 3~800 条、曲目 ≥ 4 首优先全长专辑、绝不推荐大众爆款/翻唱/DJ拼盘/口水热歌，并避开已收藏与历史日记推荐），挑选 2 张冷门佳作细读曲目、厂牌/流派与乐评，把深度推荐写入公开日记${clause}${replyClause}${personaClause}${styleClause}`;
   }
   const preferText = cfg.preferences?.preferKind === "song" ? "单曲" : "值得整专听的专辑";
   const refLine = tasteBits.length
@@ -544,7 +602,7 @@ function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: Recommend
       ? `，并结合多人（${tagsText}）共同喜好分析（${tasteBits.join("；")}）避开多方已收藏`
       : `，并结合 ${tagsText} 的喜好（${tasteBits.join("；")}）避开双方已收藏`)
     : "";
-  return `请用 qqmusic-companion 插件检查状态，进入【推荐新专辑】模式：按我的口味${refLine}，找 2 张${preferText}，读取热评后把推荐写入公开日记${clause}${replyClause}${personaClause}`;
+  return `请用 qqmusic-companion 插件检查状态，进入【推荐新专辑】模式：按我的口味${refLine}，找 2 张${preferText}，读取热评后把推荐写入公开日记${clause}${replyClause}${personaClause}${styleClause}`;
 }
 
 function ensureScheduleDraft(cfg: StateSnapshot["config"]): ScheduleConfig {
@@ -741,6 +799,10 @@ function renderOverview(container: HTMLElement) {
       ? ` · 已记住 @${selTargets[0].name} ${favTotal} 张收藏`
       : "";
 
+  const styleTip = (state.styleMemory?.sampleCount || 0) > 0
+    ? ` · 已学 ${state.styleMemory!.sampleCount} 条真人语感`
+    : "";
+
   container.appendChild(
     el("div", { class: "card" },
       el("div", { class: "card-head" },
@@ -754,7 +816,7 @@ function renderOverview(container: HTMLElement) {
       el("div", {
         class: "pill-row",
         text: account?.musicid
-          ? `账号：${account.name || "已登录"} (${account.musicid}) · 低频直发 · 写冷却：${config.risk.writeGapSec}s${tasteInfo}${schedInfo}`
+          ? `账号：${account.name || "已登录"} (${account.musicid}) · 低频直发 · 写冷却：${config.risk.writeGapSec}s${tasteInfo}${styleTip}${schedInfo}`
           : `未登录 · 低频直发 · 扫码后可读取听歌基因与留评${schedInfo}`,
       }),
       el("div", { class: "row", style: "padding:4px 0 10px; border-bottom:none" },
@@ -1101,7 +1163,7 @@ function renderDiscover(container: HTMLElement) {
                   const action = cfg?.comment?.enabled === false
                     ? "写一段推荐摘要写入公开日记（当前已关闭评论，不要发表）"
                     : `通过 qqm comment --go 直接发表 1 条真诚不浮夸的评论${mentionHint}`;
-                  return askAgent(`请帮我基于${target}的热评和特色，${action}${buildPersonaClause()}。`);
+                  return askAgent(`请帮我基于${target}的热评和特色，${action}${buildPersonaClause()}${buildStyleClauseFromState()}。`);
                 },
               })
             : null,
@@ -2046,7 +2108,7 @@ function renderSettings(container: HTMLElement) {
                       class: "btn btn-sm btn-primary",
                       text: "让 AI 回复",
                       onclick: () => askAgent(
-                        `请针对 ${r.bizType}:${r.bizId}（《${r.title || r.target}》）评论区中 @${r.nick || "听友"} 的回复「${r.content}」，结合原评论「${r.rootPreview || ""}」和作品特色，通过 qqm comment --type ${r.bizType} --id ${r.bizId} --reply-id "${r.replyToCmId}" --root-id "${r.rootCmId}" --reply-nick "${r.nick || ""}" --title "${r.title || ""}" --content "<真诚自然的回复>" --go 发表回复${buildPersonaClause()}。`,
+                        `请针对 ${r.bizType}:${r.bizId}（《${r.title || r.target}》）评论区中 @${r.nick || "听友"} 的回复「${r.content}」，结合原评论「${r.rootPreview || ""}」和作品特色，通过 qqm comment --type ${r.bizType} --id ${r.bizId} --reply-id "${r.replyToCmId}" --root-id "${r.rootCmId}" --reply-nick "${r.nick || ""}" --title "${r.title || ""}" --content "<真诚自然的回复>" --go 发表回复${buildPersonaClause()}${buildStyleClauseFromState()}。`,
                         `回复 @${r.nick || "听友"} 的评论`,
                       ),
                     }),
@@ -2115,6 +2177,160 @@ function renderSettings(container: HTMLElement) {
           makeSwitch(rep.attachMentionOnReply, (v) => saveConfigPatch({ reply: { attachMentionOnReply: v } })),
         ),
         scanListEl,
+      ),
+    );
+  }
+
+  // Card 2b-style: Real-human style learning & anti-AI memory
+  if (match("学习 语感 真人 风格 记忆 去AI味 style memory learn cliche")) {
+    const sCfg: StyleLearnConfig = config.styleLearn ?? {
+      enabled: true,
+      albumSampleCount: 10,
+      commentsPerAlbum: 15,
+      injectExamples: 10,
+      maxReplyChars: 45,
+      avoidAiCliches: true,
+    };
+    const mem = state.styleMemory;
+    const sampleCount = mem?.sampleCount || 0;
+    const stats = mem?.stats;
+    const albumCntInp = el("input", { class: "input input-num", type: "number", min: 3, max: 30, value: String(sCfg.albumSampleCount) });
+    const maxCharsInp = el("input", { class: "input input-num", type: "number", min: 15, max: 120, value: String(sCfg.maxReplyChars) });
+    const injectInp = el("input", { class: "input input-num", type: "number", min: 3, max: 20, value: String(sCfg.injectExamples) });
+    const summaryTa = el("textarea", {
+      class: "textarea",
+      rows: 3,
+      value: mem?.customSummary || "",
+      placeholder: "例如：像深夜随手打的短句，只聊一个吉他音色或鼓点瞬间，不打句号、不做全面总结……",
+    });
+
+    const learnBtn = el("button", {
+      class: "btn btn-sm",
+      text: busyKey === "learnStyle" ? "抽样学习中…" : "从收藏评论区学习",
+      disabled: busyKey === "learnStyle",
+      onclick: async () => {
+        const albums = Math.max(3, Math.min(30, Math.floor(Number(albumCntInp.value) || 10)));
+        showToast(`正在从 ${albums} 张收藏专辑评论区限流抽样学习…`, "info");
+        busyKey = "learnStyle"; render();
+        try {
+          const res = await callTool<any>("app_learn_style", { albums, perAlbum: sCfg.commentsPerAlbum });
+          if (res?.ok && state) {
+            state.styleMemory = res.styleMemory;
+            if (res.scheduleMeta) state.scheduleMeta = res.scheduleMeta;
+            showToast(`已学习 ${res.albumsThisRun} 张专辑，新增 ${res.keptNew} 条（共 ${res.styleMemory.sampleCount} 条真人语料）`, "ok");
+          } else {
+            showToast(res?.error || "学习失败", "err");
+          }
+        } catch (e: any) {
+          showToast(`学习失败：${e?.message || e}`, "err");
+        }
+        busyKey = ""; render();
+      },
+    });
+
+    const samples = mem?.previewSamples || [];
+    const shownSamples = expandStyleSamples ? samples : samples.slice(0, 6);
+    const sampleBlock = samples.length
+      ? el("div", { class: "row-col", style: "gap:5px; margin-top:6px" },
+          el("div", { style: "display:flex; align-items:center; justify-content:space-between; gap:8px" },
+            el("div", { class: "row-label", text: `精选真人语料预览（${shownSamples.length}/${samples.length} 条）` }),
+            el("div", { class: "btn-row" },
+              samples.length > 6
+                ? el("button", {
+                    class: "link-btn",
+                    text: expandStyleSamples ? "收起" : "展开全部预览",
+                    onclick: () => { expandStyleSamples = !expandStyleSamples; render(); },
+                  })
+                : null,
+              el("button", {
+                class: "link-btn",
+                style: "color:var(--danger)",
+                text: "清空记忆",
+                onclick: async () => {
+                  const res = await callTool<any>("app_clear_style_memory");
+                  if (res?.ok && state) {
+                    state.styleMemory = res.styleMemory;
+                    showToast("已清空语感记忆", "ok");
+                    render();
+                  }
+                },
+              }),
+            ),
+          ),
+          el("div", { class: expandStyleSamples ? "album-list-scroll" : "row-col", style: "gap:5px" },
+            ...shownSamples.map((s) =>
+              el("div", { class: "album-mini" },
+                el("span", { class: "album-mini-name", style: "white-space:normal", text: `${s.kind === "reply" ? "↳ " : ""}${s.text}` }),
+                el("span", { class: "album-mini-sub", text: `${s.albumName ? s.albumName.slice(0, 12) : ""} · 👍${s.praiseNum || 0}` }),
+              ),
+            ),
+          ),
+        )
+      : el("div", { class: "row-hint", text: "点击「从收藏评论区学习」会按限流规则抽样 @ 好友已同步收藏专辑的热评与子评论，自动过滤百科模板与广告。" });
+
+    container.appendChild(
+      el("div", { class: "card" },
+        el("div", { class: "card-head" },
+          el("div", { style: "display:flex; align-items:center; gap:6px; flex-wrap:wrap" },
+            el("div", { class: "card-title", text: "真人语感学习（去 AI 味风格记忆）" }),
+            el("span", { class: `title-badge ${sampleCount > 0 ? "ok" : ""}`, text: sampleCount > 0 ? `已记 ${sampleCount} 条语料` : "尚未学习" }),
+          ),
+          el("div", { class: "btn-row" },
+            learnBtn,
+            el("button", {
+              class: "btn btn-sm",
+              text: "让 AI 提炼风格",
+              disabled: sampleCount === 0,
+              onclick: () => askAgent(
+                "请运行 qqm style show 阅读我从 @ 好友收藏专辑评论区采集的真实评论语料与统计，提炼出一份自然接地气、毫无 AI 腔调的专属说话风格总结（不超过 220 字，说明长度节奏、标点习惯、口语质感与禁止的 AI 套话），并通过 qqm style summary --text \"...\" 保存到风格记忆中。",
+                "提炼评论区真人语感风格",
+              ),
+            }),
+            el("button", {
+              class: "btn btn-sm btn-primary",
+              text: "保存",
+              onclick: async () => {
+                await saveConfigPatch({
+                  styleLearn: {
+                    enabled: sCfg.enabled,
+                    avoidAiCliches: sCfg.avoidAiCliches,
+                    albumSampleCount: Math.max(3, Math.min(30, Math.floor(Number(albumCntInp.value) || 10))),
+                    maxReplyChars: Math.max(15, Math.min(120, Math.floor(Number(maxCharsInp.value) || 45))),
+                    injectExamples: Math.max(3, Math.min(20, Math.floor(Number(injectInp.value) || 10))),
+                  },
+                }, "语感学习配置已保存");
+                const sumRes = await callTool<any>("app_save_style_summary", { customSummary: summaryTa.value.trim() });
+                if (sumRes?.ok && state) {
+                  state.styleMemory = sumRes.styleMemory;
+                  if (sumRes.scheduleMeta) state.scheduleMeta = sumRes.scheduleMeta;
+                  render();
+                }
+              },
+            }),
+          ),
+        ),
+        el("div", {
+          class: "pill-row",
+          text: stats && stats.sampleCount > 0
+            ? `已扫 ${mem?.sourceSummary?.albumsScanned || 0} 张专辑 · 中位 ${stats.medianLength} 字 · 短评(≤40字)占比 ${Math.round(stats.shortRatio * 100)}% · ${stats.punctuationStyle}${stats.topPhrases?.length ? ` · 高频词：${stats.topPhrases.slice(0, 6).join("/")}` : ""}`
+            : "尚未采集社区真实评论语料",
+        }),
+        el("div", { class: "row" },
+          el("div", { class: "row-label", text: "发评 / 回复时启用真人语感记忆" }),
+          makeSwitch(sCfg.enabled, (v) => saveConfigPatch({ styleLearn: { enabled: v } })),
+        ),
+        el("div", { class: "row" },
+          el("div", null,
+            el("div", { class: "row-label", text: "强力去 AI 味约束" }),
+            el("div", { class: "row-hint", text: "禁用排比总结、冒号解释与「层层递进/余波/浑然一体」等 AI 套话" }),
+          ),
+          makeSwitch(sCfg.avoidAiCliches, (v) => saveConfigPatch({ styleLearn: { avoidAiCliches: v } })),
+        ),
+        el("div", { class: "row" }, el("div", { class: "row-label", text: "每次抽样专辑数（3~30）" }), albumCntInp),
+        el("div", { class: "row" }, el("div", { class: "row-label", text: "期望字数参考上限（15~120）" }), maxCharsInp),
+        el("div", { class: "row" }, el("div", { class: "row-label", text: "注入例句数（3~20）" }), injectInp),
+        el("div", { class: "row-col" }, el("div", { class: "row-label", text: "专属风格提炼总结" }), summaryTa),
+        sampleBlock,
       ),
     );
   }

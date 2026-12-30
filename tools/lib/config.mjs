@@ -35,6 +35,14 @@ export const DEFAULTS = {
     maxTurnsPerThread: 2,
     attachMentionOnReply: false,
   },
+  styleLearn: {
+    enabled: true,
+    albumSampleCount: 10, // 3..30
+    commentsPerAlbum: 15, // 5..25
+    injectExamples: 10, // 3..20
+    maxReplyChars: 45, // 15..120
+    avoidAiCliches: true,
+  },
   mention: {
     enabled: false,
     name: '', // 兼容派生：当前已选对象昵称（单人或逗号拼接多人）
@@ -519,6 +527,20 @@ export function sanitizeConfig(cfg) {
     dailyLimit: Number.isFinite(rLimit) ? Math.min(15, Math.max(0, Math.floor(rLimit))) : 3,
     maxTurnsPerThread: Number.isFinite(rTurns) ? Math.min(5, Math.max(1, Math.floor(rTurns))) : 2,
     attachMentionOnReply: Boolean(rawReply.attachMentionOnReply),
+  }
+
+  const rawStyle = next.styleLearn && typeof next.styleLearn === 'object' ? next.styleLearn : {}
+  const clampInt = (v, min, max, fallback) => {
+    const n = Number(v)
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : fallback
+  }
+  next.styleLearn = {
+    enabled: rawStyle.enabled !== false,
+    albumSampleCount: clampInt(rawStyle.albumSampleCount, 3, 30, 10),
+    commentsPerAlbum: clampInt(rawStyle.commentsPerAlbum, 5, 25, 15),
+    injectExamples: clampInt(rawStyle.injectExamples, 3, 20, 10),
+    maxReplyChars: clampInt(rawStyle.maxReplyChars, 15, 120, 45),
+    avoidAiCliches: rawStyle.avoidAiCliches !== false,
   }
 
   const rawMention = cfg?.mention && typeof cfg.mention === 'object' ? cfg.mention : {}

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { HOME } from './paths.mjs'
 import { computeMentionSummary, getRecommendModeLabel, normalizeRecommendMode, readPersona } from './config.mjs'
+import { buildStyleMemoryClause, readStyleMemory } from './style-learn.mjs'
 
 export const DEFAULT_SIDECAR_ID = 'qqmusic-companion-schedule'
 
@@ -165,6 +166,11 @@ export function buildSchedulePrompt(config = {}, override = {}, personaOverride 
     : String(override?.persona ?? readPersona()).trim()
   if (personaText) {
     parts.push(`必须严格遵循以下【专属乐评人设】来起草公开日记与评论（若人设要求结尾加专属署名或标签，务必落在评论正文末尾并保持语气一致）：「${personaText.slice(0, 800)}」（注意：结尾标记请用自然词句如「整专已听。」，避免使用 [xxx · YYYY-MM-DD] 方括号日期模板以免触发平台机审仅自己可见）。`)
+  }
+
+  const styleClause = buildStyleMemoryClause(override?.styleMemory ?? readStyleMemory(), config.styleLearn || {})
+  if (styleClause) {
+    parts.push(styleClause)
   }
 
   parts.push('随后将 2 张专辑的名称、歌手、整专亮点、热评共鸣与 H5 链接追加写入公开日记（qqm diary append --kind public）。')

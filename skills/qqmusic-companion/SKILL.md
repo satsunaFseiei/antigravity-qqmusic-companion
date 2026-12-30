@@ -104,6 +104,11 @@ qqm comment --type album --id <数字bizId> --mid <mid> --title "专辑名" --co
 qqm replies-scan --limit 8
 # 盖楼回复某条评论（受 reply.enabled、每日回复上限、单条去重与同楼层轮次上限保护）：
 qqm comment --type song --id <数字bizId> --reply-id <目标CmId> --root-id <根CmId> --reply-nick "昵称" --content "真诚的回复" --go
+# 真人语感学习（从 @ 好友已同步收藏专辑评论区限流抽样，去 AI 味）：
+qqm style learn --albums 10 --per-album 15
+qqm style show
+qqm style prompt
+qqm style summary --text "像深夜随手打的短句，只抓一个听感瞬间"
 ```
 
 ### 4. 管理多个 `@` 指定人、共同喜好分析与三模式（推荐新专辑 / 重温收藏 / Digger 淘碟）
