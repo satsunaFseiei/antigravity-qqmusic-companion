@@ -104,11 +104,14 @@ qqm comment --type album --id <数字bizId> --mid <mid> --title "专辑名" --co
 qqm replies-scan --limit 8
 # 盖楼回复某条评论（受 reply.enabled、每日回复上限、单条去重与同楼层轮次上限保护）：
 qqm comment --type song --id <数字bizId> --reply-id <目标CmId> --root-id <根CmId> --reply-nick "昵称" --content "真诚的回复" --go
-# 真人语感学习（从 @ 好友已同步收藏专辑评论区限流抽样，去 AI 味）：
-qqm style learn --albums 10 --per-album 15
+# 真人语感学习（从 @ 好友已同步收藏专辑评论区限流抽样，去 AI 味，并可同时提取保存评论区配图）：
+qqm style learn --albums 10 --per-album 15 [--no-images]
 qqm style show
 qqm style prompt
 qqm style summary --text "像深夜随手打的短句，只抓一个听感瞬间"
+# 管理评论区配图库并在发评/回复时附带图片（注：带图需账号评论学分 ≥100，返回 20013 则说明暂未解锁）：
+qqm style images list | add --file <本地图片路径> | add --url <QQ音乐评论图片URL> | remove --id <图片ID> | upload --id <图片ID>
+qqm comment --type song --id <数字bizId> --content "真好听" --image <图片ID或本地路径> --go
 ```
 
 ### 4. 管理多个 `@` 指定人、共同喜好分析与三模式（推荐新专辑 / 重温收藏 / Digger 淘碟）

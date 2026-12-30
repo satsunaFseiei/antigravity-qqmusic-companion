@@ -124,11 +124,31 @@ interface StyleLearnConfig {
   injectExamples: number;
   maxReplyChars: number;
   avoidAiCliches: boolean;
+  saveImages?: boolean;
+  maxImages?: number;
+}
+
+interface StyleImageItem {
+  id: string;
+  fileName: string;
+  mime: string;
+  width: number;
+  height: number;
+  picSize: string;
+  sizeBytes: number;
+  source: string;
+  uploadedUrl: string;
+  commentText: string;
+  albumName?: string;
+  singer?: string;
+  praiseNum?: number;
+  createdAt?: string;
+  dataUrl?: string;
 }
 
 interface StyleMemorySnapshot {
   updatedAt: string;
-  sourceSummary: { albumsScanned: number; albumNames: string[]; rawSeen: number; keptCount: number; targetNames: string[] };
+  sourceSummary: { albumsScanned: number; albumNames: string[]; rawSeen: number; keptCount: number; imagesCount?: number; targetNames: string[] };
   stats: {
     sampleCount: number;
     medianLength: number;
@@ -142,7 +162,9 @@ interface StyleMemorySnapshot {
   customSummary: string;
   antiAiRules: string[];
   sampleCount: number;
+  imagesCount?: number;
   previewSamples: Array<{ text: string; kind: string; albumName?: string; singer?: string; praiseNum?: number }>;
+  previewImages?: StyleImageItem[];
 }
 
 interface StateSnapshot {
@@ -245,8 +267,11 @@ let lastFallbackPrompt = "";
 let triggerDraft: TriggerConfig | null = null;
 let workspaceListCache: Array<{ projectId: string; latestTitle: string; count: number }> | null = null;
 let discoverReplyTarget: { id: string; rootId: string; nick: string; content: string } | null = null;
+let discoverSelectedImageId = "";
 let replyScanResult: { checkedTargets: number; trackedCount: number; pendingReplies: Array<any>; errors?: Array<any> } | null = null;
 let expandStyleSamples = false;
+let styleImagesCache: StyleImageItem[] = [];
+let styleImagesLoaded = false;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -799,8 +824,10 @@ function renderOverview(container: HTMLElement) {
       ? ` · 已记住 @${selTargets[0].name} ${favTotal} 张收藏`
       : "";
 
-  const styleTip = (state.styleMemory?.sampleCount || 0) > 0
-    ? ` · 已学 ${state.styleMemory!.sampleCount} 条真人语感`
+  const styleCount = state.styleMemory?.sampleCount || 0;
+  const imgCount = state.styleMemory?.imagesCount || 0;
+  const styleTip = styleCount > 0 || imgCount > 0
+    ? ` · 已学 ${styleCount} 条真人语感${imgCount > 0 ? ` / ${imgCount} 图` : ""}`
     : "";
 
   container.appendChild(
@@ -1033,6 +1060,18 @@ async function loadDiscoverDetail(item: any) {
   busyKey = ""; render();
 }
 
+async function loadStyleImages(force = false): Promise<void> {
+  if (styleImagesLoaded && !force) return;
+  try {
+    const res = await callTool<any>("app_style_images_list");
+    if (res?.ok && Array.isArray(res.images)) {
+      styleImagesCache = res.images;
+      styleImagesLoaded = true;
+      render();
+    }
+  } catch {}
+}
+
 function renderDiscover(container: HTMLElement) {
   const bar = el("div", { class: "card" },
     el("div", { class: "btn-row", style: "justify-content:space-between" },
@@ -1111,13 +1150,43 @@ function renderDiscover(container: HTMLElement) {
           ? el("div", { class: "pill-row", text: `原评论：${discoverReplyTarget.content.slice(0, 80)}` })
           : null,
         cmText,
+        (() => {
+          const imgs = styleImagesCache.length ? styleImagesCache : (state?.styleMemory?.previewImages || []);
+          const picked = imgs.find((i) => i.id === discoverSelectedImageId) || null;
+          if (!imgs.length && !discoverSelectedImageId) return null;
+          const imgSel = el("select", {
+            class: "select",
+            style: "min-width:150px; height:28px; font-size:11.5px",
+            onchange: (e: Event) => {
+              discoverSelectedImageId = (e.target as HTMLSelectElement).value;
+              render();
+            },
+          },
+            el("option", { value: "", text: "不附带配图", selected: !discoverSelectedImageId }),
+            ...imgs.map((img) =>
+              el("option", {
+                value: img.id,
+                text: `${img.commentText ? img.commentText.slice(0, 14) : (img.albumName || img.id)}${img.picSize ? ` (${img.picSize})` : ""}`,
+                selected: img.id === discoverSelectedImageId,
+              }),
+            ),
+          );
+          return el("div", { class: "style-img-picker" },
+            picked?.dataUrl ? el("img", { class: "style-img-mini", src: picked.dataUrl, alt: picked.commentText || picked.id }) : null,
+            el("span", { class: "row-hint", style: "margin:0", text: "可选配图：" }),
+            imgSel,
+            picked
+              ? el("button", { class: "link-btn", text: "清除", onclick: () => { discoverSelectedImageId = ""; render(); } })
+              : null,
+          );
+        })(),
         el("div", { class: "btn-row" },
           el("button", {
             class: "btn btn-primary btn-sm",
             text: busyKey === "post" ? "发送中…" : (discoverReplyTarget ? "发送回复" : "直接发表评论"),
             disabled: busyKey === "post",
             onclick: async () => {
-              if (!cmText.value.trim()) { showToast("请先输入正文", "err"); return; }
+              if (!cmText.value.trim() && !discoverSelectedImageId) { showToast("请先输入正文或选择配图", "err"); return; }
               busyKey = "post"; render();
               try {
                 const payload: Record<string, any> = {
@@ -1131,16 +1200,23 @@ function renderDiscover(container: HTMLElement) {
                   payload.rootId = discoverReplyTarget.rootId;
                   payload.replyNick = discoverReplyTarget.nick;
                 }
+                if (discoverSelectedImageId) {
+                  payload.imageId = discoverSelectedImageId;
+                }
                 const res = await callTool<any>("app_comment_post", payload);
                 if (state && res.quota) state.quota = res.quota;
                 if (state && res.traffic) state.traffic = res.traffic;
                 if (res.ok) {
                   cmText.value = "";
+                  discoverSelectedImageId = "";
                   const wasReply = Boolean(discoverReplyTarget);
                   discoverReplyTarget = null;
-                  showToast(`${wasReply ? "已回复评论" : "已发表评论"}（cmId=${res.cmId || "ok"}）`, "ok");
+                  showToast(`${wasReply ? "已回复评论" : "已发表评论"}${res.picUrl ? "（带图）" : ""}（cmId=${res.cmId || "ok"}）`, "ok");
                 } else {
-                  showToast(`发送失败：${res.error || res.msg || "未知错误"}`, "err", res.verifyUrl || "");
+                  const errText = res.noImagePermission
+                    ? `无法带图：${res.hint || res.msg || "无图片权限（评论学分需达100）"}`
+                    : (res.error || res.msg || "未知错误");
+                  showToast(`发送失败：${errText}`, "err", res.verifyUrl || "");
                 }
               } catch (e: any) {
                 showToast(`发送失败：${e?.message || e}`, "err");
@@ -1195,7 +1271,33 @@ function renderDiscover(container: HTMLElement) {
                       : null,
                   ),
                 ),
-                el("div", { class: "row-hint", style: "color:var(--text-2); margin-top:4px", text: c.content }),
+                el("div", { class: "row-hint", style: "color:var(--text-2); margin-top:4px", text: c.content || (c.pic ? "[图片评论]" : "") }),
+                c.pic
+                  ? el("div", { class: "btn-row", style: "margin-top:4px" },
+                      el("span", { class: "title-badge", text: `含配图${c.picSize ? ` ${c.picSize}` : ""}` }),
+                      el("button", {
+                        class: "link-btn",
+                        text: "收藏此图",
+                        onclick: async () => {
+                          const res = await callTool<any>("app_style_image_add", {
+                            url: c.pic,
+                            picSize: c.picSize || "",
+                            caption: String(c.content || "").slice(0, 60),
+                            albumName: meta.name || "",
+                          });
+                          if (res?.ok && state) {
+                            state.styleMemory = res.styleMemory;
+                            styleImagesCache = res.images || [];
+                            styleImagesLoaded = true;
+                            showToast("已收藏到真人配图库", "ok");
+                            render();
+                          } else {
+                            showToast(res?.error || "收藏图片失败", "err");
+                          }
+                        },
+                      }),
+                    )
+                  : null,
               ),
             ),
           )
@@ -2182,7 +2284,7 @@ function renderSettings(container: HTMLElement) {
   }
 
   // Card 2b-style: Real-human style learning & anti-AI memory
-  if (match("学习 语感 真人 风格 记忆 去AI味 style memory learn cliche")) {
+  if (match("学习 语感 真人 风格 记忆 去AI味 图片 配图 表情包 style memory learn cliche image")) {
     const sCfg: StyleLearnConfig = config.styleLearn ?? {
       enabled: true,
       albumSampleCount: 10,
@@ -2190,13 +2292,22 @@ function renderSettings(container: HTMLElement) {
       injectExamples: 10,
       maxReplyChars: 45,
       avoidAiCliches: true,
+      saveImages: true,
+      maxImages: 40,
     };
     const mem = state.styleMemory;
     const sampleCount = mem?.sampleCount || 0;
+    const imagesCount = mem?.imagesCount || styleImagesCache.length || 0;
+    if (imagesCount > 0 && !styleImagesLoaded) {
+      void loadStyleImages();
+    }
     const stats = mem?.stats;
     const albumCntInp = el("input", { class: "input input-num", type: "number", min: 3, max: 30, value: String(sCfg.albumSampleCount) });
     const maxCharsInp = el("input", { class: "input input-num", type: "number", min: 15, max: 120, value: String(sCfg.maxReplyChars) });
     const injectInp = el("input", { class: "input input-num", type: "number", min: 3, max: 20, value: String(sCfg.injectExamples) });
+    const maxImgsInp = el("input", { class: "input input-num", type: "number", min: 0, max: 120, value: String(sCfg.maxImages ?? 40) });
+    const localImgPathInp = el("input", { class: "input", style: "flex:1; min-width:160px", placeholder: "输入本地图片路径（PNG/JPG/GIF/WebP）..." });
+    const localImgCapInp = el("input", { class: "input", style: "width:150px", placeholder: "配图用途备注（可选）" });
     const summaryTa = el("textarea", {
       class: "textarea",
       rows: 3,
@@ -2210,14 +2321,22 @@ function renderSettings(container: HTMLElement) {
       disabled: busyKey === "learnStyle",
       onclick: async () => {
         const albums = Math.max(3, Math.min(30, Math.floor(Number(albumCntInp.value) || 10)));
-        showToast(`正在从 ${albums} 张收藏专辑评论区限流抽样学习…`, "info");
+        const maxImgs = Math.max(0, Math.min(120, Math.floor(Number(maxImgsInp.value) || 0)));
+        showToast(`正在从 ${albums} 张收藏专辑评论区限流抽样学习${sCfg.saveImages !== false && maxImgs > 0 ? "（含配图）" : ""}…`, "info");
         busyKey = "learnStyle"; render();
         try {
-          const res = await callTool<any>("app_learn_style", { albums, perAlbum: sCfg.commentsPerAlbum });
+          const res = await callTool<any>("app_learn_style", {
+            albums,
+            perAlbum: sCfg.commentsPerAlbum,
+            saveImages: sCfg.saveImages !== false,
+            maxImages: maxImgs,
+          });
           if (res?.ok && state) {
             state.styleMemory = res.styleMemory;
             if (res.scheduleMeta) state.scheduleMeta = res.scheduleMeta;
-            showToast(`已学习 ${res.albumsThisRun} 张专辑，新增 ${res.keptNew} 条（共 ${res.styleMemory.sampleCount} 条真人语料）`, "ok");
+            styleImagesLoaded = false;
+            void loadStyleImages(true);
+            showToast(`已学习 ${res.albumsThisRun} 张专辑，新增 ${res.keptNew} 条语料、${res.imagesSavedNew || 0} 张配图`, "ok");
           } else {
             showToast(res?.error || "学习失败", "err");
           }
@@ -2227,6 +2346,77 @@ function renderSettings(container: HTMLElement) {
         busyKey = ""; render();
       },
     });
+
+    const displayedImgs = styleImagesCache.length ? styleImagesCache : (mem?.previewImages || []);
+    const imageBlock = el("div", { class: "row-col", style: "gap:6px; margin-top:6px" },
+      el("div", { style: "display:flex; align-items:center; justify-content:space-between; gap:8px" },
+        el("div", { class: "row-label", text: `评论区配图库（已保存 ${displayedImgs.length} 张）` }),
+        displayedImgs.length
+          ? el("button", {
+              class: "link-btn",
+              text: "刷新缩略图",
+              onclick: () => { void loadStyleImages(true); },
+            })
+          : null,
+      ),
+      el("div", { style: "display:flex; gap:6px; flex-wrap:wrap" },
+        localImgPathInp,
+        localImgCapInp,
+        el("button", {
+          class: "btn btn-sm",
+          text: "+ 添加本地图片",
+          onclick: async () => {
+            const fp = localImgPathInp.value.trim();
+            if (!fp) { showToast("请填写本地图片路径", "err"); return; }
+            const res = await callTool<any>("app_style_image_add", { filePath: fp, caption: localImgCapInp.value.trim() });
+            if (res?.ok && state) {
+              localImgPathInp.value = "";
+              localImgCapInp.value = "";
+              state.styleMemory = res.styleMemory;
+              styleImagesCache = res.images || [];
+              styleImagesLoaded = true;
+              showToast("已加入评论配图库", "ok");
+              render();
+            } else {
+              showToast(res?.error || "添加图片失败", "err");
+            }
+          },
+        }),
+      ),
+      displayedImgs.length
+        ? el("div", { class: "style-img-grid" },
+            ...displayedImgs.slice(0, 18).map((img) =>
+              el("div", { class: "style-img-card" },
+                img.dataUrl
+                  ? el("img", { class: "style-img-thumb", src: img.dataUrl, alt: img.commentText || img.id })
+                  : el("div", { class: "style-img-thumb", style: "display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--text-3)", text: img.picSize || "图片" }),
+                el("div", { class: "style-img-meta" },
+                  el("div", { class: "style-img-cap", title: img.commentText || img.albumName || img.id, text: img.commentText || img.albumName || img.id }),
+                  el("div", { class: "style-img-foot" },
+                    el("span", { text: img.uploadedUrl ? "CDN" : (img.picSize || "本地") }),
+                    el("button", {
+                      class: "link-btn",
+                      style: "font-size:10px; color:var(--danger)",
+                      text: "删除",
+                      onclick: async () => {
+                        const res = await callTool<any>("app_style_image_delete", { id: img.id });
+                        if (res?.ok && state) {
+                          state.styleMemory = res.styleMemory;
+                          styleImagesCache = res.images || [];
+                          styleImagesLoaded = true;
+                          if (discoverSelectedImageId === img.id) discoverSelectedImageId = "";
+                          showToast("已删除配图", "ok");
+                          render();
+                        }
+                      },
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : el("div", { class: "row-hint", text: "开启「提取并保存评论区配图」后点击学习，或在寻碟页热评中点击「收藏此图」。发送带图评论需 QQ 音乐评论学分达到 100。" }),
+    );
 
     const samples = mem?.previewSamples || [];
     const shownSamples = expandStyleSamples ? samples : samples.slice(0, 6);
@@ -2250,7 +2440,10 @@ function renderSettings(container: HTMLElement) {
                   const res = await callTool<any>("app_clear_style_memory");
                   if (res?.ok && state) {
                     state.styleMemory = res.styleMemory;
-                    showToast("已清空语感记忆", "ok");
+                    styleImagesCache = [];
+                    styleImagesLoaded = true;
+                    discoverSelectedImageId = "";
+                    showToast("已清空语感记忆与配图", "ok");
                     render();
                   }
                 },
@@ -2273,7 +2466,7 @@ function renderSettings(container: HTMLElement) {
         el("div", { class: "card-head" },
           el("div", { style: "display:flex; align-items:center; gap:6px; flex-wrap:wrap" },
             el("div", { class: "card-title", text: "真人语感学习（去 AI 味风格记忆）" }),
-            el("span", { class: `title-badge ${sampleCount > 0 ? "ok" : ""}`, text: sampleCount > 0 ? `已记 ${sampleCount} 条语料` : "尚未学习" }),
+            el("span", { class: `title-badge ${sampleCount > 0 ? "ok" : ""}`, text: sampleCount > 0 ? `已记 ${sampleCount} 条 / ${imagesCount} 图` : "尚未学习" }),
           ),
           el("div", { class: "btn-row" },
             learnBtn,
@@ -2294,9 +2487,11 @@ function renderSettings(container: HTMLElement) {
                   styleLearn: {
                     enabled: sCfg.enabled,
                     avoidAiCliches: sCfg.avoidAiCliches,
+                    saveImages: sCfg.saveImages !== false,
                     albumSampleCount: Math.max(3, Math.min(30, Math.floor(Number(albumCntInp.value) || 10))),
                     maxReplyChars: Math.max(15, Math.min(120, Math.floor(Number(maxCharsInp.value) || 45))),
                     injectExamples: Math.max(3, Math.min(20, Math.floor(Number(injectInp.value) || 10))),
+                    maxImages: Math.max(0, Math.min(120, Math.floor(Number(maxImgsInp.value) || 40))),
                   },
                 }, "语感学习配置已保存");
                 const sumRes = await callTool<any>("app_save_style_summary", { customSummary: summaryTa.value.trim() });
@@ -2326,10 +2521,19 @@ function renderSettings(container: HTMLElement) {
           ),
           makeSwitch(sCfg.avoidAiCliches, (v) => saveConfigPatch({ styleLearn: { avoidAiCliches: v } })),
         ),
+        el("div", { class: "row" },
+          el("div", null,
+            el("div", { class: "row-label", text: "提取并保存评论区配图（含回复）" }),
+            el("div", { class: "row-hint", text: "自动抓取热评与新评中的图片保存到本地，供发评/回复选用（带图需账号评论学分 ≥100）" }),
+          ),
+          makeSwitch(sCfg.saveImages !== false, (v) => saveConfigPatch({ styleLearn: { saveImages: v } })),
+        ),
         el("div", { class: "row" }, el("div", { class: "row-label", text: "每次抽样专辑数（3~30）" }), albumCntInp),
+        el("div", { class: "row" }, el("div", { class: "row-label", text: "最多保存配图数（0~120）" }), maxImgsInp),
         el("div", { class: "row" }, el("div", { class: "row-label", text: "期望字数参考上限（15~120）" }), maxCharsInp),
         el("div", { class: "row" }, el("div", { class: "row-label", text: "注入例句数（3~20）" }), injectInp),
         el("div", { class: "row-col" }, el("div", { class: "row-label", text: "专属风格提炼总结" }), summaryTa),
+        imageBlock,
         sampleBlock,
       ),
     );

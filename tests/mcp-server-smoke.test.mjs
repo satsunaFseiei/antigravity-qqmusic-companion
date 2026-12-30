@@ -205,6 +205,12 @@ test('MCP App server exposes ui:// resource, entrypoints, and app-only state too
     assert.ok(diggerTool)
     assert.deepEqual(diggerTool._meta?.ui?.visibility, ['app'])
 
+    for (const toolName of ['app_style_images_list', 'app_style_image_add', 'app_style_image_delete', 'app_style_image_upload']) {
+      const t = toolsList.result.tools.find((x) => x.name === toolName)
+      assert.ok(t, `missing tool ${toolName}`)
+      assert.deepEqual(t._meta?.ui?.visibility, ['app'])
+    }
+
     const saveDiggerSched = await rpc.send('tools/call', {
       name: 'app_save_schedule',
       arguments: { schedule: { enabled: false, mode: 'digger', times: ['22:15'] } },

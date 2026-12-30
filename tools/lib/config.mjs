@@ -42,6 +42,8 @@ export const DEFAULTS = {
     injectExamples: 10, // 3..20
     maxReplyChars: 45, // 15..120
     avoidAiCliches: true,
+    saveImages: true,
+    maxImages: 40, // 0..120
   },
   mention: {
     enabled: false,
@@ -541,6 +543,8 @@ export function sanitizeConfig(cfg) {
     injectExamples: clampInt(rawStyle.injectExamples, 3, 20, 10),
     maxReplyChars: clampInt(rawStyle.maxReplyChars, 15, 120, 45),
     avoidAiCliches: rawStyle.avoidAiCliches !== false,
+    saveImages: rawStyle.saveImages !== false,
+    maxImages: clampInt(rawStyle.maxImages, 0, 120, 40),
   }
 
   const rawMention = cfg?.mention && typeof cfg.mention === 'object' ? cfg.mention : {}

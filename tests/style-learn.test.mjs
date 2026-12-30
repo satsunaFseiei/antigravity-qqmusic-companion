@@ -4,12 +4,20 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
+  addLocalStyleImage,
   analyzeCommentCorpus,
+  buildStyleImagePreviewDataUrl,
   buildStyleMemoryClause,
   clearStyleMemory,
+  detectImageMeta,
+  downloadAndSaveCommentImage,
+  isAllowedCommentImageUrl,
   isQualityHumanComment,
   learnStyleFromMentionAlbums,
   readStyleMemory,
+  removeStyleImage,
+  resolveStyleImageRef,
+  saveStyleImageUploadedUrl,
 } from '../tools/lib/style-learn.mjs'
 import { sanitizeConfig } from '../tools/lib/config.mjs'
 
@@ -76,7 +84,7 @@ test('learnStyleFromMentionAlbums spreads across singers, filters noise, dedupli
         ],
         selectedIds: ['t1'],
       },
-      styleLearn: { enabled: true, albumSampleCount: 2, commentsPerAlbum: 10 },
+      styleLearn: { enabled: true, albumSampleCount: 2, commentsPerAlbum: 10, saveImages: false },
     })
 
     const visited = []
@@ -126,6 +134,141 @@ test('learnStyleFromMentionAlbums spreads across singers, filters noise, dedupli
 
     clearStyleMemory(memFile)
     assert.equal(readStyleMemory(memFile).samples.length, 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+const TINY_PNG = Buffer.from(
+  '89504e470d0a1a0a0000000d4948445200000002000000030806000000222f4b560000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082',
+  'hex',
+)
+
+test('image URL allowlist, format detection, download/dedup, local add, upload cache, and remove', async () => {
+  assert.equal(isAllowedCommentImageUrl('https://music-file.y.qq.com/comment/u/abc/test.png'), true)
+  assert.equal(isAllowedCommentImageUrl('http://y.gtimg.cn/music/photo.jpg'), true)
+  assert.equal(isAllowedCommentImageUrl('https://evil.example.com/a.png'), false)
+  assert.equal(isAllowedCommentImageUrl('file:///etc/passwd'), false)
+
+  const pngMeta = detectImageMeta(TINY_PNG)
+  assert.equal(pngMeta.mime, 'image/png')
+  assert.equal(pngMeta.ext, 'png')
+  assert.equal(pngMeta.width, 2)
+  assert.equal(pngMeta.height, 3)
+  assert.equal(pngMeta.picSize, '2x3')
+  assert.equal(detectImageMeta(Buffer.from('not an image at all')), null)
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqm-style-img-'))
+  const memFile = path.join(dir, 'style-memory.json')
+  const imgDir = path.join(dir, 'style-images')
+  const localSrc = path.join(dir, 'my-meme.png')
+  fs.writeFileSync(localSrc, TINY_PNG)
+
+  try {
+    const mockFetch = async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => TINY_PNG,
+    })
+
+    // Download from QQ Music comment CDN
+    const dl = await downloadAndSaveCommentImage({
+      url: 'https://music-file.y.qq.com/comment/u/abc/test.png',
+      commentText: '经典',
+      album: { id: 123, name: 'Test Album', singer: 'Band A' },
+      praiseNum: 10,
+      imagesDir: imgDir,
+      fetchImpl: mockFetch,
+    })
+    assert.equal(dl.ok, true)
+    assert.equal(dl.entry.picSize, '2x3')
+    assert.ok(fs.existsSync(dl.entry.file))
+    assert.ok(dl.entry.uploadedUrl.startsWith('https://music-file.y.qq.com/comment/'))
+
+    // Local image add & preview data URL
+    const added = addLocalStyleImage({ filePath: localSrc, caption: '听哭了', memoryFile: memFile, imagesDir: imgDir })
+    assert.equal(added.ok, true)
+    assert.equal(added.entry.commentText, '听哭了')
+    const dataUrl = buildStyleImagePreviewDataUrl(added.entry, imgDir)
+    assert.match(dataUrl, /^data:image\/png;base64,/)
+
+    // Upload URL caching & resolveStyleImageRef
+    assert.equal(saveStyleImageUploadedUrl({ id: added.entry.id, uploadedUrl: 'https://music-file.y.qq.com/comment/cached.png', memoryFile: memFile }), true)
+    const resolved = resolveStyleImageRef(added.entry.id, memFile, imgDir)
+    assert.equal(resolved.uploadedUrl, 'https://music-file.y.qq.com/comment/cached.png')
+
+    // buildStyleMemoryClause mentions saved images
+    const clause = buildStyleMemoryClause({ images: [added.entry], samples: [], stats: {} }, { enabled: true, saveImages: true })
+    assert.match(clause, /已收藏 1 张评论区配图/)
+    assert.match(clause, /20013/)
+
+    // Remove deletes metadata & file
+    const rem = removeStyleImage({ id: added.entry.id, memoryFile: memFile, imagesDir: imgDir })
+    assert.equal(rem.ok, true)
+    assert.equal(fs.existsSync(added.entry.file), false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('learnStyleFromMentionAlbums extracts images from new comments when hot comments have none', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqm-style-learn-img-'))
+  const memFile = path.join(dir, 'style-memory.json')
+  const imgDir = path.join(dir, 'style-images')
+  try {
+    const config = sanitizeConfig({
+      mention: {
+        enabled: true,
+        targets: [
+          {
+            id: 't1',
+            name: '好友甲',
+            uid: 'u1',
+            taste: { favAlbumsSample: [{ id: 201, mid: 'm201', name: 'Album X', singer: 'Band X' }] },
+          },
+        ],
+        selectedIds: ['t1'],
+      },
+      styleLearn: { enabled: true, albumSampleCount: 1, commentsPerAlbum: 10, saveImages: true, maxImages: 5 },
+    })
+
+    const kinds = []
+    const runBridge = async (_cmd, args) => {
+      const kind = args[args.indexOf('--kind') + 1]
+      kinds.push(kind)
+      if (kind === 'hot') {
+        return { ok: true, comments: [{ content: '鼓点一出来就起鸡皮疙瘩了', praiseNum: 30 }] }
+      }
+      return {
+        ok: true,
+        comments: [
+          {
+            content: '太神了',
+            praiseNum: 2,
+            pic: 'https://music-file.y.qq.com/comment/u/demo/pic1.png',
+            picSize: '2x3',
+          },
+        ],
+      }
+    }
+
+    const res = await learnStyleFromMentionAlbums({
+      config,
+      runBridge,
+      trafficGuard: { runGuarded: ({ fn }) => fn() },
+      file: memFile,
+      imagesDir: imgDir,
+      fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => TINY_PNG }),
+    })
+    assert.equal(res.ok, true)
+    assert.deepEqual(kinds, ['hot', 'new'])
+    assert.equal(res.sampleCount, 1)
+    assert.equal(res.imagesSavedNew, 1)
+    assert.equal(res.imagesCount, 1)
+
+    clearStyleMemory(memFile, imgDir)
+    assert.equal(readStyleMemory(memFile).images.length, 0)
+    assert.equal(fs.existsSync(res.memory.images[0].file), false)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

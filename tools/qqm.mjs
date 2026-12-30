@@ -40,10 +40,16 @@ import { defaultTrafficGuard, TrafficError } from './lib/traffic.mjs'
 import { canCommentTarget, canReplyTarget, recordComment, recordReply, todayStats } from './lib/quota.mjs'
 import { scanIncomingReplies } from './lib/reply-scan.mjs'
 import {
+  addLocalStyleImage,
   buildStyleMemoryClause,
   clearStyleMemory,
+  downloadAndSaveCommentImage,
+  formatStyleImagesSummary,
   learnStyleFromMentionAlbums,
   readStyleMemory,
+  removeStyleImage,
+  resolveStyleImageRef,
+  saveStyleImageUploadedUrl,
   writeStyleMemory,
 } from './lib/style-learn.mjs'
 import { resolveShareLink } from './lib/share-link.mjs'
@@ -106,8 +112,8 @@ function inferH5Url(bizType, bizId, mid = '', explicitUrl = '') {
   return ''
 }
 
-async function postCommentDirect({ bizType, bizId, content, replyId = '', rootId = '', replyNick = '', atList = [], title = '', acct }) {
-  const opKey = `comment:${bizType}:${bizId}:${replyId}:${content}`
+async function postCommentDirect({ bizType, bizId, content, replyId = '', rootId = '', replyNick = '', atList = [], picUrl = '', picSize = '', title = '', acct }) {
+  const opKey = `comment:${bizType}:${bizId}:${replyId}:${content}:${picUrl}`
   const res = await defaultTrafficGuard.runGuarded({
     kind: 'write',
     accountKey: acct,
@@ -116,21 +122,83 @@ async function postCommentDirect({ bizType, bizId, content, replyId = '', rootId
       const args = ['--biz-type', bizType, '--biz-id', String(bizId), '--content', content]
       if (replyId) args.push('--reply-id', replyId)
       if (Array.isArray(atList) && atList.length > 0) args.push('--at-list', JSON.stringify(atList))
+      if (picUrl) {
+        args.push('--pic-url', picUrl)
+        if (picSize) args.push('--pic-size', picSize)
+      }
       return runBridge('comment-post', args)
     },
   })
   if (res.ok) {
+    const picNote = picUrl ? ' [带图]' : ''
     if (replyId) {
       recordReply({ bizType, bizId, title, replyToCmId: replyId, rootCmId: rootId || replyId, cmId: res.cmId || '', nick: replyNick, content })
-      appendLog({ kind: 'reply-sent', target: `${bizType}:${bizId}`, title, cmId: res.cmId || '', note: `${replyNick ? `回复 ${replyNick}：` : ''}${content.slice(0, 60)}` })
+      appendLog({ kind: 'reply-sent', target: `${bizType}:${bizId}`, title, cmId: res.cmId || '', note: `${replyNick ? `回复 ${replyNick}：` : ''}${content.slice(0, 60)}${picNote}` })
     } else {
       recordComment({ bizType, bizId, title, cmId: res.cmId || '', content })
-      appendLog({ kind: 'comment-sent', target: `${bizType}:${bizId}`, title, cmId: res.cmId || '', note: content.slice(0, 60) })
+      appendLog({ kind: 'comment-sent', target: `${bizType}:${bizId}`, title, cmId: res.cmId || '', note: `${content.slice(0, 60)}${picNote}` })
     }
   } else {
     appendLog({ kind: 'comment-failed', target: `${bizType}:${bizId}`, title, note: String(res.msg || res.error || '').slice(0, 120) })
   }
   return res
+}
+
+async function resolveAndUploadCommentImage(imageRef, { explicitPicUrl = '', explicitPicSize = '', dryRun = false } = {}) {
+  const cleanExplicit = String(explicitPicUrl || '').trim()
+  if (cleanExplicit) {
+    return { ok: true, picUrl: cleanExplicit, picSize: String(explicitPicSize || '').trim(), source: 'url' }
+  }
+  if (!imageRef) return { ok: true, picUrl: '', picSize: '', source: '' }
+  const resolved = resolveStyleImageRef(imageRef)
+  if (!resolved || resolved.error) {
+    return { ok: false, error: resolved?.error || `未找到配图：${imageRef}` }
+  }
+  if (resolved.uploadedUrl) {
+    return {
+      ok: true,
+      id: resolved.id,
+      picUrl: resolved.uploadedUrl,
+      picSize: resolved.picSize || '',
+      cached: true,
+      source: resolved.source,
+    }
+  }
+  if (!resolved.exists || !resolved.file) {
+    return { ok: false, error: `本地图片文件缺失：${resolved.fileName || imageRef}` }
+  }
+  if (dryRun) {
+    return {
+      ok: true,
+      id: resolved.id,
+      file: resolved.file,
+      picUrl: '',
+      picSize: resolved.picSize || '',
+      willUpload: true,
+      source: resolved.source,
+    }
+  }
+  const up = await runBridge('upload-comment-image', ['--file', resolved.file], { timeoutMs: 45_000 })
+  if (!up?.ok || !up.cdnUrl) {
+    return { ok: false, error: up?.error || '上传评论图片失败' }
+  }
+  if (resolved.id) {
+    saveStyleImageUploadedUrl({
+      id: resolved.id,
+      uploadedUrl: up.cdnUrl,
+      picSize: up.picSize || '',
+      width: up.width || 0,
+      height: up.height || 0,
+    })
+  }
+  return {
+    ok: true,
+    id: resolved.id,
+    picUrl: up.cdnUrl,
+    picSize: up.picSize || resolved.picSize || '',
+    cached: false,
+    source: resolved.source,
+  }
 }
 
 async function cmdDeps(flags) {
@@ -677,7 +745,9 @@ async function main() {
           customSummary: mem.customSummary,
           antiAiRules: mem.antiAiRules,
           sampleCount: mem.samples.length,
+          imagesCount: mem.images.length,
           previewSamples: mem.samples.slice(0, 15),
+          images: formatStyleImagesSummary(mem.images),
         })
         return
       }
@@ -689,12 +759,14 @@ async function main() {
           trafficGuard: defaultTrafficGuard,
           albumCount: flags.albums,
           commentsPerAlbum: flags['per-album'],
+          saveImages: flags['no-images'] ? false : undefined,
+          maxImages: flags['max-images'],
           reset: Boolean(flags.reset),
         })
         if (!res.ok) { out(res, 1); return }
         appendLog({
           kind: 'style-learned',
-          note: `抽样 ${res.albumsThisRun} 张专辑 · 新增 ${res.keptNew} 条（共 ${res.sampleCount} 条）`,
+          note: `抽样 ${res.albumsThisRun} 张专辑 · 新增 ${res.keptNew} 条语料、${res.imagesSavedNew || 0} 张配图（共 ${res.sampleCount} 条 / ${res.imagesCount || 0} 图）`,
         })
         const meta = getScheduleMeta(cfg)
         if (meta.sidecarExists) syncScheduleSidecar(cfg)
@@ -703,11 +775,63 @@ async function main() {
           albumsThisRun: res.albumsThisRun,
           rawSeen: res.rawSeen,
           keptNew: res.keptNew,
+          imagesSavedNew: res.imagesSavedNew || 0,
+          imagesCount: res.imagesCount || 0,
           sampleCount: res.sampleCount,
           stats: res.stats,
           errors: res.errors,
           previewSamples: res.memory.samples.slice(0, 10),
+          previewImages: formatStyleImagesSummary(res.memory.images, undefined, { limit: 10 }),
         })
+        return
+      }
+      if (sub === 'images') {
+        const action = pos[2] || 'list'
+        if (action === 'list') {
+          const mem = readStyleMemory()
+          out({ ok: true, count: mem.images.length, images: formatStyleImagesSummary(mem.images, undefined, { limit: 120 }) })
+          return
+        }
+        if (action === 'add') {
+          if (flags.url) {
+            const dl = await downloadAndSaveCommentImage({
+              url: String(flags.url),
+              picSize: String(flags['pic-size'] || ''),
+              commentText: String(flags.caption || ''),
+              album: flags.album ? { name: String(flags.album) } : null,
+            })
+            if (!dl.ok) { out(dl, 1); return }
+            const mem = readStyleMemory()
+            if (!mem.images.some((x) => x.sha1 === dl.entry.sha1)) {
+              mem.images.unshift(dl.entry)
+              mem.updatedAt = new Date().toISOString()
+              writeStyleMemory(mem)
+            }
+            out({ ok: true, image: formatStyleImagesSummary([dl.entry])[0], count: mem.images.length })
+            return
+          }
+          const filePath = String(flags.file || pos[3] || '').trim()
+          if (!filePath) { out({ ok: false, error: '请提供 --file <本地图片路径> 或 --url <QQ音乐评论图片URL>' }, 1); return }
+          const res = addLocalStyleImage({ filePath, caption: String(flags.caption || '') })
+          if (!res.ok) { out(res, 1); return }
+          out({ ok: true, image: formatStyleImagesSummary([res.entry])[0], count: res.memory.images.length })
+          return
+        }
+        if (action === 'remove' || action === 'del') {
+          const id = String(flags.id || pos[3] || '').trim()
+          const res = removeStyleImage({ id })
+          if (!res.ok) { out(res, 1); return }
+          out({ ok: true, removedId: res.removed.id, count: res.memory.images.length })
+          return
+        }
+        if (action === 'upload') {
+          const id = String(flags.id || pos[3] || '').trim()
+          if (!id) { out({ ok: false, error: '请提供 --id <图片ID>' }, 1); return }
+          const up = await resolveAndUploadCommentImage(id)
+          out(up, up.ok ? 0 : 1)
+          return
+        }
+        out({ ok: false, error: `未知 style images 子命令：${action}` }, 1)
         return
       }
       if (sub === 'prompt') {
@@ -757,7 +881,10 @@ async function main() {
         return
       }
       if (!Number.isInteger(bizId) || bizId <= 0) { out({ ok: false, error: '请提供有效的数字 --id' }, 1); return }
-      if (!rawContent) { out({ ok: false, error: '请提供 --content 评论内容' }, 1); return }
+      const imageRef = String(flags.image || '').trim()
+      const explicitPicUrl = String(flags['pic-url'] || '').trim()
+      const explicitPicSize = String(flags['pic-size'] || '').trim()
+      if (!rawContent && !imageRef && !explicitPicUrl) { out({ ok: false, error: '请提供 --content 评论内容或 --image 配图' }, 1); return }
 
       const shouldMention = isReply
         ? (!flags['no-mention'] && Boolean(cfg.reply?.attachMentionOnReply))
@@ -783,6 +910,16 @@ async function main() {
         return
       }
 
+      const imgRes = await resolveAndUploadCommentImage(imageRef, {
+        explicitPicUrl,
+        explicitPicSize,
+        dryRun: !flags.go,
+      })
+      if (!imgRes.ok) {
+        out({ ok: false, error: imgRes.error }, 1)
+        return
+      }
+
       if (!flags.go) {
         out({
           ok: true,
@@ -794,12 +931,25 @@ async function main() {
           rootId: isReply ? rootId : undefined,
           content,
           atList,
+          image: imageRef || explicitPicUrl ? { id: imgRes.id || '', picUrl: imgRes.picUrl || '', picSize: imgRes.picSize || '', willUpload: Boolean(imgRes.willUpload) } : undefined,
           message: '干跑预览（未实际发送）。确认发送请加 --go。',
         })
         return
       }
 
-      const res = await postCommentDirect({ bizType, bizId, content, replyId, rootId, replyNick, atList, title: flags.title || '', acct })
+      const res = await postCommentDirect({
+        bizType,
+        bizId,
+        content,
+        replyId,
+        rootId,
+        replyNick,
+        atList,
+        picUrl: imgRes.picUrl || '',
+        picSize: imgRes.picSize || '',
+        title: flags.title || '',
+        acct,
+      })
       out(res, res.ok ? 0 : 1)
       return
     }
@@ -903,8 +1053,8 @@ async function main() {
         'taste [--num 15]',
         'comments --type song|album|playlist --id <bizId> [--kind hot|new|recommend]',
         'replies-scan [--limit 8]',
-        'style show | learn [--albums 10] [--per-album 15] [--reset] | prompt | summary --text <t> | clear',
-        'comment --type song|album|playlist --id <bizId> --content <text> [--reply-id <id>] [--root-id <id>] [--reply-nick <nick>] [--no-mention] [--go]',
+        'style show | learn [--albums 10] [--per-album 15] [--no-images] [--reset] | images [list|add --file|--url|remove --id|upload --id] | prompt | summary --text <t> | clear',
+        'comment --type song|album|playlist --id <bizId> --content <text> [--image <id_or_path>] [--pic-url <url>] [--reply-id <id>] [--root-id <id>] [--reply-nick <nick>] [--no-mention] [--go]',
         'diary append --kind public|private --text <text> | read --kind public|private',
         'config get | set --key <dot.path> --value <val>',
         'traffic status | resume --go',

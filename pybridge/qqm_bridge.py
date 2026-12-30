@@ -10,12 +10,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
+import struct
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
@@ -288,6 +294,10 @@ def _normalize_comment(cm: Any) -> dict[str, Any]:
                 "nick": str(sc.get("Nick") or sc.get("nick") or ""),
                 "encryptUin": str(sc.get("EncryptUin") or sc.get("encrypt_uin") or ""),
                 "content": str(sc.get("Content") or sc.get("content") or ""),
+                "pic": str(sc.get("Pic") or sc.get("pic") or ""),
+                "picSize": str(sc.get("PicSize") or sc.get("pic_size") or ""),
+                "emoPic": str(sc.get("EmoPic") or sc.get("emo_pic") or ""),
+                "emoPkgId": int(sc.get("EmoPkgID") or sc.get("emo_pkg_id") or 0),
                 "pubTime": int(sc.get("PubTime") or sc.get("pub_time") or 0),
                 "praiseNum": int(sc.get("PraiseNum") or sc.get("praise_num") or 0),
                 "parentId": str(parent.get("CmId") or parent.get("cmid") or ""),
@@ -300,12 +310,101 @@ def _normalize_comment(cm: Any) -> dict[str, Any]:
         "nick": str(d.get("nick") or d.get("Nick") or ""),
         "encryptUin": str(d.get("encrypt_uin") or d.get("EncryptUin") or ""),
         "content": str(d.get("content") or d.get("Content") or ""),
+        "pic": str(d.get("pic") or d.get("Pic") or ""),
+        "picSize": str(d.get("pic_size") or d.get("PicSize") or ""),
+        "emoPic": str(d.get("emo_pic") or d.get("EmoPic") or ""),
+        "emoPkgId": int(d.get("emo_pkg_id") or d.get("EmoPkgID") or 0),
         "pubTime": int(d.get("pub_time") or d.get("PubTime") or 0),
         "praiseNum": int(d.get("praise_num") or d.get("PraiseNum") or 0),
         "replyCnt": int(d.get("reply_cnt") or d.get("ReplyCnt") or 0),
         "isSelf": bool(d.get("is_self") or d.get("IsSelf")),
         "subComments": subs,
     }
+
+
+def _detect_image_meta(data: bytes) -> tuple[str, str, int, int]:
+    """Detect (mime, ext, width, height) from raw image bytes without Pillow."""
+    n = len(data)
+    if n >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", data[16:24])
+        return "image/png", "png", int(w), int(h)
+    if n >= 10 and data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        return "image/gif", "gif", int(w), int(h)
+    if n >= 3 and data[:3] == b"\xff\xd8\xff":
+        i = 2
+        w = h = 0
+        while i + 9 < n:
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                i += 2
+                continue
+            if i + 4 > n:
+                break
+            seg_len = struct.unpack(">H", data[i + 2 : i + 4])[0]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if i + 9 <= n:
+                    h, w = struct.unpack(">HH", data[i + 5 : i + 9])
+                break
+            if seg_len < 2:
+                break
+            i += 2 + seg_len
+        return "image/jpeg", "jpg", int(w), int(h)
+    if n >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X" and n >= 30:
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return "image/webp", "webp", w, h
+        if chunk == b"VP8L" and n >= 25:
+            b0, b1, b2, b3 = data[21], data[22], data[23], data[24]
+            w = 1 + (((b1 & 0x3F) << 8) | b0)
+            h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+            return "image/webp", "webp", w, h
+        if chunk == b"VP8 " and n >= 30 and data[23:26] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            h = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            return "image/webp", "webp", int(w), int(h)
+        return "image/webp", "webp", 0, 0
+    return "", "", 0, 0
+
+
+def _cos_auth_header(
+    method: str,
+    url_path: str,
+    secret_id: str,
+    secret_key: str,
+    host: str,
+    now_ts: int | None = None,
+    expire_sec: int = 600,
+) -> str:
+    now = int(now_ts or time.time())
+    key_time = f"{now - 60};{now + expire_sec}"
+    sign_key = hmac.new(secret_key.encode("utf-8"), key_time.encode("utf-8"), hashlib.sha1).hexdigest()
+    uri_path = urllib.parse.quote(url_path, safe="/-_.~")
+    header_list = "host" if host else ""
+    http_headers = f"host={urllib.parse.quote(host.lower(), safe='')}" if host else ""
+    http_string = f"{method.lower()}\n{uri_path}\n\n{http_headers}\n"
+    sha1_http = hashlib.sha1(http_string.encode("utf-8")).hexdigest()
+    string_to_sign = f"sha1\n{key_time}\n{sha1_http}\n"
+    signature = hmac.new(sign_key.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1).hexdigest()
+    return (
+        f"q-sign-algorithm=sha1&q-ak={secret_id}&q-sign-time={key_time}"
+        f"&q-key-time={key_time}&q-header-list={header_list}"
+        f"&q-url-param-list=&q-signature={signature}"
+    )
+
+
+def _put_cos_sync(host: str, url_path: str, data: bytes, headers: dict[str, str]) -> tuple[int, str]:
+    req = urllib.request.Request(f"https://{host}{url_path}", data=data, method="PUT", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), exc.read().decode("utf-8", errors="replace")
 
 
 def _parse_id_value(raw: str) -> int | str:
@@ -813,26 +912,124 @@ async def cmd_comments(args: argparse.Namespace) -> dict[str, Any]:
     cred = load_credential(Path(args.cred_file))
     async with Client(credential=cred or Credential()) as client:
         kind = args.kind.lower()
+        req_base: dict[str, Any] = {
+            "BizType": int(biz_type),
+            "BizId": str(args.biz_id),
+            "LastCommentSeqNo": "",
+            "PageSize": int(args.num),
+            "PageNum": max(0, int(args.page) - 1),
+            "PicEnable": 1,
+        }
         if kind == "new":
-            resp = await client.comment.get_new_comments(
-                biz_id=args.biz_id, page_num=args.page, page_size=args.num, biz_type=biz_type
-            )
+            method = "GetNewCommentList"
+            req_base.update({"HashTagID": "", "SelfSeeEnable": 1, "AudioEnable": 1})
         elif kind == "recommend":
-            resp = await client.comment.get_recommend_comments(
-                biz_id=args.biz_id, page_num=args.page, page_size=args.num, biz_type=biz_type
-            )
+            method = "GetRecCommentList"
+            req_base.update({"HotType": 1, "WithAirborne": 0})
         else:
-            resp = await client.comment.get_hot_comments(
-                biz_id=args.biz_id, page_num=args.page, page_size=args.num, biz_type=biz_type
-            )
+            method = "GetHotCommentList"
+            req_base.update({"HotType": 1, "WithAirborne": 0})
+        raw = await client.comment._build_cgi("music.globalComment.CommentRead", method, req_base, credential=cred)
+        cl = (raw.get("CommentList") or {}) if isinstance(raw, dict) else {}
+        comments_raw = cl.get("Comments") or []
         return {
             "ok": True,
             "bizType": bt_key,
             "bizId": args.biz_id,
             "kind": kind,
-            "total": int(resp.total_cm_num or resp.total or len(resp.comments)),
-            "hasMore": bool(resp.has_more),
-            "comments": [_normalize_comment(c) for c in resp.comments],
+            "total": int(raw.get("TotalCmNum") or cl.get("Total") or len(comments_raw)),
+            "hasMore": bool(cl.get("HasMore") or raw.get("HasMore")),
+            "comments": [_normalize_comment(c) for c in comments_raw if isinstance(c, dict)],
+        }
+
+
+async def cmd_upload_comment_image(args: argparse.Namespace) -> dict[str, Any]:
+    fp = Path(args.file)
+    if not fp.is_file():
+        return {"ok": False, "error": f"图片文件不存在：{fp}"}
+    data = fp.read_bytes()
+    if len(data) == 0:
+        return {"ok": False, "error": "图片文件为空"}
+    if len(data) > 5 * 1024 * 1024:
+        return {"ok": False, "error": "图片大小超过 5 MB 上限"}
+    mime, ext, width, height = _detect_image_meta(data)
+    if not mime:
+        return {"ok": False, "error": "不支持的图片格式，请使用 PNG / JPG / GIF / WebP"}
+    sha1 = hashlib.sha1(data).hexdigest()
+    upload_name = fp.name if fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp") else f"{sha1}.{ext}"
+    cred = load_credential(Path(args.cred_file))
+    if not cred_is_valid(cred):
+        return {"ok": False, "authExpired": True, "error": "尚未登录 QQ 音乐，无法上传评论图片。"}
+    async with Client(credential=cred) as client:
+        init_res = await client.helper._build_cgi(
+            "music.filesys.FileSystem",
+            "InitUpload",
+            {"BusID": "comment", "Files": [{"FileSha1": sha1, "FileName": upload_name, "FileSize": len(data)}]},
+            preserve_bool=False,
+            sign=True,
+            require_login=True,
+            credential=cred,
+        )
+        auth = init_res.get("AuthInfo") or {}
+        files = init_res.get("Files") or []
+        if not files:
+            return {"ok": False, "error": "InitUpload 未返回上传目标"}
+        finfo = files[0]
+        obj_key = str(finfo.get("ObjectKey") or "")
+        buckets = finfo.get("Buckets") or []
+        if not obj_key or not buckets:
+            return {"ok": False, "error": "InitUpload 返回的存储桶信息不完整"}
+        target = buckets[0]
+        bucket_info = target.get("Bucket") or {}
+        bname = str(bucket_info.get("Name") or "")
+        region = str(bucket_info.get("Region") or "")
+        upload_status = int(target.get("UploadStatus") or 0)
+        if upload_status != 1:
+            host = f"{bname}.cos.accelerate.myqcloud.com" if region == "accelerate" else f"{bname}.cos.{region}.myqcloud.com"
+            url_path = "/" + obj_key.lstrip("/")
+            auth_hdr = _cos_auth_header("PUT", url_path, str(auth["SecretID"]), str(auth["SecretKey"]), host=host)
+            status, body = await asyncio.to_thread(
+                _put_cos_sync,
+                host,
+                url_path,
+                data,
+                {
+                    "Host": host,
+                    "Authorization": auth_hdr,
+                    "x-cos-security-token": str(auth["Token"]),
+                    "x-cos-storage-class": "STANDARD",
+                    "Content-Type": mime,
+                },
+            )
+            if status >= 300:
+                return {"ok": False, "error": f"COS 图片上传失败（HTTP {status}）：{body[:200]}"}
+        fin_res = await client.helper._build_cgi(
+            "music.filesys.FileSystem",
+            "FinishUpload",
+            {"BusID": "comment", "Results": [{"Storage": {"Bucket": {"Name": bname, "Region": region}, "ObjectKey": obj_key}, "UploadResult": 0}]},
+            preserve_bool=False,
+            sign=True,
+            require_login=True,
+            credential=cred,
+        )
+        objs = fin_res.get("Objects") or []
+        if not objs:
+            return {"ok": False, "error": "FinishUpload 未返回图片 URL"}
+        url_info = objs[0].get("Url") or {}
+        cdn_url = str(url_info.get("CDNURL") or url_info.get("URL") or "")
+        if not cdn_url:
+            return {"ok": False, "error": "FinishUpload 返回的 CDN URL 为空"}
+        pic_size = f"{width}x{height}" if width > 0 and height > 0 else ""
+        return {
+            "ok": True,
+            "url": str(url_info.get("URL") or cdn_url),
+            "cdnUrl": cdn_url,
+            "width": width,
+            "height": height,
+            "picSize": pic_size,
+            "sha1": sha1,
+            "sizeBytes": len(data),
+            "mime": mime,
         }
 
 
@@ -841,8 +1038,10 @@ async def cmd_comment_post(args: argparse.Namespace) -> dict[str, Any]:
     if bt_key not in BIZ_TYPE_MAP:
         return {"ok": False, "error": f"不支持的评论目标类型：{args.biz_type}"}
     content = args.content.strip()
-    if not content:
-        return {"ok": False, "error": "评论内容不能为空"}
+    pic_url = str(args.pic_url or "").strip()
+    pic_size = str(args.pic_size or "").strip()
+    if not content and not pic_url:
+        return {"ok": False, "error": "评论内容与图片不能同时为空"}
     at_list: list[dict[str, Any]] = []
     if args.at_list:
         try:
@@ -874,15 +1073,35 @@ async def cmd_comment_post(args: argparse.Namespace) -> dict[str, Any]:
         req_data["RepliedCmId"] = args.reply_id
     if at_list:
         req_data["AtList"] = at_list
+    if pic_url:
+        req_data["Pic"] = pic_url
+        if pic_size:
+            req_data["PicSize"] = pic_size
     async with Client(credential=cred) as client:
-        resp = await client.comment._build_cgi(
-            "music.globalComment.CommentWriteServer",
-            "AddComment",
-            req_data,
-            response_model=AddCommentResponse,
-            require_login=True,
-            credential=cred,
-        )
+        try:
+            resp = await client.comment._build_cgi(
+                "music.globalComment.CommentWriteServer",
+                "AddComment",
+                req_data,
+                response_model=AddCommentResponse,
+                require_login=True,
+                credential=cred,
+            )
+        except CgiApiException as exc:
+            code = int(getattr(exc, "code", 0) or 0)
+            data = getattr(exc, "data", None)
+            msg = str(data.get("Msg") or "") if isinstance(data, dict) else ""
+            dlg = data.get("Dlg") if isinstance(data, dict) else None
+            hint = str(dlg.get("Txt") or "") if isinstance(dlg, dict) else ""
+            no_img_perm = code == 20013 or "无图片权限" in msg or "评论带图" in hint
+            return {
+                "ok": False,
+                "code": code,
+                "noImagePermission": no_img_perm,
+                "msg": msg or f"发表评论失败（code={code}）",
+                "error": f"{msg}：{hint}" if (msg and hint) else (msg or str(exc)),
+                "hint": hint or None,
+            }
         if resp.verify_url:
             return {
                 "ok": False,
@@ -899,6 +1118,8 @@ async def cmd_comment_post(args: argparse.Namespace) -> dict[str, Any]:
                 "parentId": str(resp.parent or ""),
                 "floor": int(resp.floor or 0),
                 "atList": at_list,
+                "picUrl": pic_url or None,
+                "picSize": pic_size or None,
                 "msg": str(resp.msg or "ok"),
             }
         return {
@@ -1338,9 +1559,14 @@ def build_parser() -> argparse.ArgumentParser:
     cp = sub.add_parser("comment-post")
     cp.add_argument("--biz-type", default="song")
     cp.add_argument("--biz-id", type=int, required=True)
-    cp.add_argument("--content", required=True)
+    cp.add_argument("--content", default="")
     cp.add_argument("--reply-id", default="")
     cp.add_argument("--at-list", default="")
+    cp.add_argument("--pic-url", default="")
+    cp.add_argument("--pic-size", default="")
+
+    ui_img = sub.add_parser("upload-comment-image")
+    ui_img.add_argument("--file", required=True)
 
     cd = sub.add_parser("comment-delete")
     cd.add_argument("--cm-id", required=True)
@@ -1385,6 +1611,7 @@ HANDLERS = {
     "taste": cmd_taste,
     "comments": cmd_comments,
     "comment-post": cmd_comment_post,
+    "upload-comment-image": cmd_upload_comment_image,
     "comment-delete": cmd_comment_delete,
     "singer-similar": cmd_singer_similar,
     "singer-albums": cmd_singer_albums,

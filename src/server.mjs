@@ -31,7 +31,18 @@ import { PLUGIN_ROOT, runBridge } from "../tools/lib/bridge.mjs";
 import { defaultTrafficGuard, TrafficError } from "../tools/lib/traffic.mjs";
 import { canCommentTarget, canReplyTarget, recordComment, recordReply, todayStats } from "../tools/lib/quota.mjs";
 import { scanIncomingReplies } from "../tools/lib/reply-scan.mjs";
-import { clearStyleMemory, learnStyleFromMentionAlbums, readStyleMemory, writeStyleMemory } from "../tools/lib/style-learn.mjs";
+import {
+  addLocalStyleImage,
+  clearStyleMemory,
+  downloadAndSaveCommentImage,
+  formatStyleImagesSummary,
+  learnStyleFromMentionAlbums,
+  readStyleMemory,
+  removeStyleImage,
+  resolveStyleImageRef,
+  saveStyleImageUploadedUrl,
+  writeStyleMemory,
+} from "../tools/lib/style-learn.mjs";
 import { resolveShareLink } from "../tools/lib/share-link.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -145,6 +156,21 @@ function inferH5Url(bizType, bizId, mid = "", explicitUrl = "") {
   return "";
 }
 
+function compactStyleMemory(rawMem) {
+  const images = Array.isArray(rawMem.images) ? rawMem.images : [];
+  return {
+    updatedAt: rawMem.updatedAt,
+    sourceSummary: rawMem.sourceSummary,
+    stats: rawMem.stats,
+    customSummary: rawMem.customSummary,
+    antiAiRules: rawMem.antiAiRules,
+    sampleCount: rawMem.samples.length,
+    imagesCount: images.length,
+    previewSamples: rawMem.samples.slice(0, 15),
+    previewImages: formatStyleImagesSummary(images, undefined, { withThumb: false, limit: 20 }),
+  };
+}
+
 function buildStateSnapshot() {
   const config = readConfig();
   const credentials = readCredentialStatus();
@@ -152,16 +178,7 @@ function buildStateSnapshot() {
   const quota = todayStats();
   const scheduleMeta = getScheduleMeta(config);
   const mentionSummary = computeMentionSummary(config.mention);
-  const rawMem = readStyleMemory();
-  const styleMemory = {
-    updatedAt: rawMem.updatedAt,
-    sourceSummary: rawMem.sourceSummary,
-    stats: rawMem.stats,
-    customSummary: rawMem.customSummary,
-    antiAiRules: rawMem.antiAiRules,
-    sampleCount: rawMem.samples.length,
-    previewSamples: rawMem.samples.slice(0, 15),
-  };
+  const styleMemory = compactStyleMemory(readStyleMemory());
   const canCreateConversation = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
   return {
     version: "0.1.0",
@@ -377,7 +394,7 @@ const TOOLS = [
   {
     name: "app_comment_post",
     title: "发表评论",
-    description: "供控制台 UI 内部调用：在配额、30天去重与风控保护下直接发表评论（自动附带已启用的 @指定人）。",
+    description: "供控制台 UI 内部调用：在配额、30天去重与风控保护下直接发表评论（支持附带已保存或本地配图及 @指定人）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -388,8 +405,12 @@ const TOOLS = [
         replyId: { type: "string" },
         rootId: { type: "string" },
         replyNick: { type: "string" },
+        imageId: { type: "string" },
+        imagePath: { type: "string" },
+        picUrl: { type: "string" },
+        picSize: { type: "string" },
       },
-      required: ["bizId", "content"],
+      required: ["bizId"],
       additionalProperties: false,
     },
     _meta: APP_ONLY_META,
@@ -410,14 +431,68 @@ const TOOLS = [
   {
     name: "app_learn_style",
     title: "从收藏评论区学习真人语感",
-    description: "供控制台 UI 内部调用：限流抽样 @ 好友收藏专辑的热评与回复，清洗并保存为专属语感记忆。",
+    description: "供控制台 UI 内部调用：限流抽样 @ 好友收藏专辑的热评与回复（含配图），清洗并保存为专属语感记忆。",
     inputSchema: {
       type: "object",
       properties: {
         albums: { type: "number" },
         perAlbum: { type: "number" },
+        saveImages: { type: "boolean" },
+        maxImages: { type: "number" },
         reset: { type: "boolean" },
       },
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_style_images_list",
+    title: "查看已保存的评论区配图",
+    description: "供控制台 UI 内部调用：返回已保存评论配图列表与安全缩略图 DataURL。",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_style_image_add",
+    title: "添加评论配图",
+    description: "供控制台 UI 内部调用：从本地文件路径或 QQ 音乐评论图片 URL 添加并保存到配图库。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filePath: { type: "string" },
+        url: { type: "string" },
+        picSize: { type: "string" },
+        caption: { type: "string" },
+        albumName: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_style_image_delete",
+    title: "删除已保存配图",
+    description: "供控制台 UI 内部调用：从配图库中删除指定图片。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_style_image_upload",
+    title: "预上传配图到 QQ 音乐 CDN",
+    description: "供控制台 UI 内部调用：上传已保存配图到 QQ 音乐 comment COS 桶并缓存 CDN URL。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+      },
+      required: ["id"],
       additionalProperties: false,
     },
     _meta: APP_ONLY_META,
@@ -887,8 +962,11 @@ function createServer() {
         const replyNick = String(args.replyNick || "").trim();
         const isReply = Boolean(replyId);
         const rawContent = String(args.content || "").trim();
-        if (!Number.isInteger(bizId) || bizId <= 0 || !rawContent) {
-          return formatResult({ ok: false, error: "请提供有效的数字 bizId 和评论正文" });
+        const imageRef = String(args.imageId || args.imagePath || "").trim();
+        let picUrl = String(args.picUrl || "").trim();
+        let picSize = String(args.picSize || "").trim();
+        if (!Number.isInteger(bizId) || bizId <= 0 || (!rawContent && !imageRef && !picUrl)) {
+          return formatResult({ ok: false, error: "请提供有效的数字 bizId 和评论正文（或配图）" });
         }
         if (isReply && cfg.reply?.enabled === false) {
           return formatResult({ ok: false, error: "评论区自动回复已在系统设置中关闭。" });
@@ -913,7 +991,27 @@ function createServer() {
           return formatResult({ ok: false, error: qCheck.reason });
         }
         try {
-          const opKey = `comment:${bizType}:${bizId}:${replyId}:${content}`;
+          if (!picUrl && imageRef) {
+            const resolved = resolveStyleImageRef(imageRef);
+            if (!resolved || resolved.error) {
+              return formatResult({ ok: false, error: resolved?.error || `未找到配图：${imageRef}` });
+            }
+            if (resolved.uploadedUrl) {
+              picUrl = resolved.uploadedUrl;
+              picSize = resolved.picSize || picSize;
+            } else {
+              const up = await runBridge("upload-comment-image", ["--file", resolved.file], { timeoutMs: 45_000 });
+              if (!up?.ok || !up.cdnUrl) {
+                return formatResult({ ok: false, error: up?.error || "上传评论图片失败" });
+              }
+              picUrl = up.cdnUrl;
+              picSize = up.picSize || resolved.picSize || picSize;
+              if (resolved.id) {
+                saveStyleImageUploadedUrl({ id: resolved.id, uploadedUrl: picUrl, picSize, width: up.width || 0, height: up.height || 0 });
+              }
+            }
+          }
+          const opKey = `comment:${bizType}:${bizId}:${replyId}:${content}:${picUrl}`;
           const res = await defaultTrafficGuard.runGuarded({
             kind: "write",
             accountKey: acct,
@@ -922,21 +1020,26 @@ function createServer() {
               const postArgs = ["--biz-type", bizType, "--biz-id", String(bizId), "--content", content];
               if (replyId) postArgs.push("--reply-id", replyId);
               if (atList.length > 0) postArgs.push("--at-list", JSON.stringify(atList));
+              if (picUrl) {
+                postArgs.push("--pic-url", picUrl);
+                if (picSize) postArgs.push("--pic-size", picSize);
+              }
               return runBridge("comment-post", postArgs);
             },
           });
           if (!res.ok) {
-            appendLog({ kind: "comment-failed", target: `${bizType}:${bizId}`, title, note: String(res.msg || res.error || "").slice(0, 100) });
+            appendLog({ kind: "comment-failed", target: `${bizType}:${bizId}`, title, note: String(res.error || res.msg || "").slice(0, 120) });
             return formatResult({ ...res, traffic: defaultTrafficGuard.status(acct) });
           }
+          const picNote = picUrl ? " [带图]" : "";
           if (isReply) {
             recordReply({ bizType, bizId, title, replyToCmId: replyId, rootCmId: rootId, cmId: res.cmId || "", nick: replyNick, content });
-            appendLog({ kind: "reply-sent", target: `${bizType}:${bizId}`, title, cmId: res.cmId || "", note: `${replyNick ? `回复 ${replyNick}：` : ""}${content.slice(0, 60)}` });
+            appendLog({ kind: "reply-sent", target: `${bizType}:${bizId}`, title, cmId: res.cmId || "", note: `${replyNick ? `回复 ${replyNick}：` : ""}${content.slice(0, 60)}${picNote}` });
           } else {
             recordComment({ bizType, bizId, title, cmId: res.cmId || "", content });
-            appendLog({ kind: "comment-sent", target: `${bizType}:${bizId}`, title, cmId: res.cmId || "", note: content.slice(0, 60) });
+            appendLog({ kind: "comment-sent", target: `${bizType}:${bizId}`, title, cmId: res.cmId || "", note: `${content.slice(0, 60)}${picNote}` });
           }
-          return formatResult({ ...res, isReply, content, atList, quota: todayStats(), traffic: defaultTrafficGuard.status(acct) });
+          return formatResult({ ...res, isReply, content, atList, picUrl: picUrl || null, picSize: picSize || null, quota: todayStats(), traffic: defaultTrafficGuard.status(acct) });
         } catch (err) {
           if (err instanceof TrafficError) {
             return formatResult({
@@ -974,32 +1077,95 @@ function createServer() {
           trafficGuard: defaultTrafficGuard,
           albumCount: args.albums,
           commentsPerAlbum: args.perAlbum,
+          saveImages: args.saveImages,
+          maxImages: args.maxImages,
           reset: Boolean(args.reset),
         });
         if (!res.ok) return formatResult(res);
         appendLog({
           kind: "style-learned",
-          note: `抽样 ${res.albumsThisRun} 张专辑 · 新增 ${res.keptNew} 条（共 ${res.sampleCount} 条）`,
+          note: `抽样 ${res.albumsThisRun} 张专辑 · 新增 ${res.keptNew} 条语料、${res.imagesSavedNew || 0} 张配图（共 ${res.sampleCount} 条 / ${res.imagesCount || 0} 图）`,
         });
         const meta = getScheduleMeta(cur);
         if (meta.sidecarExists) syncScheduleSidecar(cur);
-        const rawMem = res.memory;
         return formatResult({
           ok: true,
           albumsThisRun: res.albumsThisRun,
           rawSeen: res.rawSeen,
           keptNew: res.keptNew,
+          imagesSavedNew: res.imagesSavedNew || 0,
+          imagesCount: res.imagesCount || 0,
           errors: res.errors,
           scheduleMeta: getScheduleMeta(cur),
-          styleMemory: {
-            updatedAt: rawMem.updatedAt,
-            sourceSummary: rawMem.sourceSummary,
-            stats: rawMem.stats,
-            customSummary: rawMem.customSummary,
-            antiAiRules: rawMem.antiAiRules,
-            sampleCount: rawMem.samples.length,
-            previewSamples: rawMem.samples.slice(0, 15),
-          },
+          styleMemory: compactStyleMemory(res.memory),
+        });
+      }
+
+      if (name === "app_style_images_list") {
+        const mem = readStyleMemory();
+        return formatResult({
+          ok: true,
+          imagesCount: mem.images.length,
+          images: formatStyleImagesSummary(mem.images, undefined, { withThumb: true, limit: 60 }),
+        });
+      }
+
+      if (name === "app_style_image_add") {
+        if (args.url) {
+          const dl = await downloadAndSaveCommentImage({
+            url: String(args.url),
+            picSize: String(args.picSize || ""),
+            commentText: String(args.caption || ""),
+            album: args.albumName ? { name: String(args.albumName) } : null,
+          });
+          if (!dl.ok) return formatResult(dl);
+          const mem = readStyleMemory();
+          if (!mem.images.some((x) => x.sha1 === dl.entry.sha1)) {
+            mem.images.unshift(dl.entry);
+            mem.updatedAt = new Date().toISOString();
+            writeStyleMemory(mem);
+          }
+          return formatResult({
+            ok: true,
+            styleMemory: compactStyleMemory(mem),
+            images: formatStyleImagesSummary(mem.images, undefined, { withThumb: true, limit: 60 }),
+          });
+        }
+        const res = addLocalStyleImage({ filePath: String(args.filePath || ""), caption: String(args.caption || "") });
+        if (!res.ok) return formatResult(res);
+        return formatResult({
+          ok: true,
+          styleMemory: compactStyleMemory(res.memory),
+          images: formatStyleImagesSummary(res.memory.images, undefined, { withThumb: true, limit: 60 }),
+        });
+      }
+
+      if (name === "app_style_image_delete") {
+        const res = removeStyleImage({ id: String(args.id || "") });
+        if (!res.ok) return formatResult(res);
+        return formatResult({
+          ok: true,
+          styleMemory: compactStyleMemory(res.memory),
+          images: formatStyleImagesSummary(res.memory.images, undefined, { withThumb: true, limit: 60 }),
+        });
+      }
+
+      if (name === "app_style_image_upload") {
+        const resolved = resolveStyleImageRef(String(args.id || ""));
+        if (!resolved || resolved.error) return formatResult({ ok: false, error: resolved?.error || "未找到配图" });
+        if (resolved.uploadedUrl) {
+          return formatResult({ ok: true, cdnUrl: resolved.uploadedUrl, picSize: resolved.picSize || "", cached: true });
+        }
+        const up = await runBridge("upload-comment-image", ["--file", resolved.file], { timeoutMs: 45_000 });
+        if (!up?.ok || !up.cdnUrl) return formatResult({ ok: false, error: up?.error || "上传失败" });
+        saveStyleImageUploadedUrl({ id: resolved.id, uploadedUrl: up.cdnUrl, picSize: up.picSize || "", width: up.width || 0, height: up.height || 0 });
+        const mem = readStyleMemory();
+        return formatResult({
+          ok: true,
+          cdnUrl: up.cdnUrl,
+          picSize: up.picSize || "",
+          styleMemory: compactStyleMemory(mem),
+          images: formatStyleImagesSummary(mem.images, undefined, { withThumb: true, limit: 60 }),
         });
       }
 
@@ -1017,15 +1183,7 @@ function createServer() {
         return formatResult({
           ok: true,
           scheduleMeta: getScheduleMeta(cur),
-          styleMemory: {
-            updatedAt: mem.updatedAt,
-            sourceSummary: mem.sourceSummary,
-            stats: mem.stats,
-            customSummary: mem.customSummary,
-            antiAiRules: mem.antiAiRules,
-            sampleCount: mem.samples.length,
-            previewSamples: mem.samples.slice(0, 15),
-          },
+          styleMemory: compactStyleMemory(mem),
         });
       }
 
@@ -1033,15 +1191,7 @@ function createServer() {
         const empty = clearStyleMemory();
         return formatResult({
           ok: true,
-          styleMemory: {
-            updatedAt: empty.updatedAt,
-            sourceSummary: empty.sourceSummary,
-            stats: empty.stats,
-            customSummary: empty.customSummary,
-            antiAiRules: empty.antiAiRules,
-            sampleCount: 0,
-            previewSamples: [],
-          },
+          styleMemory: compactStyleMemory(empty),
         });
       }
 
