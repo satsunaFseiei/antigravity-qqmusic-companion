@@ -29,7 +29,8 @@ import { fetchMentionAlbumsPaginated, parseCacheLimit } from "../tools/lib/menti
 import { resolvePythonBridge } from "../tools/lib/runtime.mjs";
 import { PLUGIN_ROOT, runBridge } from "../tools/lib/bridge.mjs";
 import { defaultTrafficGuard, TrafficError } from "../tools/lib/traffic.mjs";
-import { canCommentTarget, recordComment, todayStats } from "../tools/lib/quota.mjs";
+import { canCommentTarget, canReplyTarget, recordComment, recordReply, todayStats } from "../tools/lib/quota.mjs";
+import { scanIncomingReplies } from "../tools/lib/reply-scan.mjs";
 import { resolveShareLink } from "../tools/lib/share-link.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -373,8 +374,23 @@ const TOOLS = [
         title: { type: "string" },
         content: { type: "string" },
         replyId: { type: "string" },
+        rootId: { type: "string" },
+        replyNick: { type: "string" },
       },
       required: ["bizId", "content"],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_scan_replies",
+    title: "巡检评论区新回复",
+    description: "供控制台 UI 内部调用：扫描我发过的评论下的新子评论并按规则筛选待回复列表。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "number" },
+      },
       additionalProperties: false,
     },
     _meta: APP_ONLY_META,
@@ -573,6 +589,8 @@ function createServer() {
         }
         if (incomingMention.taste) {
           nextMention.taste = { ...(cur.mention?.taste || {}), ...incomingMention.taste };
+        } else if (Array.isArray(incomingMention.targets)) {
+          delete nextMention.taste;
         }
 
         const incomingRisk = { ...(args.config?.risk || {}) };
@@ -587,6 +605,7 @@ function createServer() {
           ...(args.config || {}),
           preferences: { ...cur.preferences, ...(args.config?.preferences || {}) },
           comment: { ...cur.comment, ...(args.config?.comment || {}) },
+          reply: { ...(cur.reply || {}), ...(args.config?.reply || {}) },
           mention: nextMention,
           schedule: { ...cur.schedule, ...(args.config?.schedule || {}) },
           trigger: { ...(cur.trigger || {}), ...(args.config?.trigger || {}) },
@@ -813,19 +832,33 @@ function createServer() {
         const bizType = String(args.bizType || "album");
         const bizId = Number(args.bizId);
         const title = String(args.title || "");
-        const replyId = String(args.replyId || "");
+        const replyId = String(args.replyId || "").trim();
+        const rootId = String(args.rootId || replyId).trim();
+        const replyNick = String(args.replyNick || "").trim();
+        const isReply = Boolean(replyId);
         const rawContent = String(args.content || "").trim();
         if (!Number.isInteger(bizId) || bizId <= 0 || !rawContent) {
           return formatResult({ ok: false, error: "请提供有效的数字 bizId 和评论正文" });
         }
-        const content = applyMention(rawContent, cfg.mention);
-        const atList = buildAtList(content, cfg.mention);
-        const qCheck = canCommentTarget({
-          bizType,
-          bizId,
-          dailyLimit: Number(cfg.comment?.dailyLimit ?? 3),
-          dedupDays: Number(cfg.comment?.dedupDays ?? 30),
-        });
+        if (isReply && cfg.reply?.enabled === false) {
+          return formatResult({ ok: false, error: "评论区自动回复已在系统设置中关闭。" });
+        }
+        const shouldMention = isReply ? Boolean(cfg.reply?.attachMentionOnReply) : true;
+        const content = shouldMention ? applyMention(rawContent, cfg.mention) : rawContent;
+        const atList = shouldMention ? buildAtList(content, cfg.mention) : [];
+        const qCheck = isReply
+          ? canReplyTarget({
+              replyToCmId: replyId,
+              rootCmId: rootId,
+              dailyReplyLimit: Number(cfg.reply?.dailyLimit ?? 3),
+              maxTurnsPerThread: Number(cfg.reply?.maxTurnsPerThread ?? 2),
+            })
+          : canCommentTarget({
+              bizType,
+              bizId,
+              dailyLimit: Number(cfg.comment?.dailyLimit ?? 3),
+              dedupDays: Number(cfg.comment?.dedupDays ?? 30),
+            });
         if (!qCheck.ok) {
           return formatResult({ ok: false, error: qCheck.reason });
         }
@@ -846,9 +879,14 @@ function createServer() {
             appendLog({ kind: "comment-failed", target: `${bizType}:${bizId}`, title, note: String(res.msg || res.error || "").slice(0, 100) });
             return formatResult({ ...res, traffic: defaultTrafficGuard.status(acct) });
           }
-          recordComment({ bizType, bizId, title, cmId: res.cmId || "", content });
-          appendLog({ kind: "comment-sent", target: `${bizType}:${bizId}`, title, cmId: res.cmId || "", note: content.slice(0, 60) });
-          return formatResult({ ...res, content, atList, quota: todayStats(), traffic: defaultTrafficGuard.status(acct) });
+          if (isReply) {
+            recordReply({ bizType, bizId, title, replyToCmId: replyId, rootCmId: rootId, cmId: res.cmId || "", nick: replyNick, content });
+            appendLog({ kind: "reply-sent", target: `${bizType}:${bizId}`, title, cmId: res.cmId || "", note: `${replyNick ? `回复 ${replyNick}：` : ""}${content.slice(0, 60)}` });
+          } else {
+            recordComment({ bizType, bizId, title, cmId: res.cmId || "", content });
+            appendLog({ kind: "comment-sent", target: `${bizType}:${bizId}`, title, cmId: res.cmId || "", note: content.slice(0, 60) });
+          }
+          return formatResult({ ...res, isReply, content, atList, quota: todayStats(), traffic: defaultTrafficGuard.status(acct) });
         } catch (err) {
           if (err instanceof TrafficError) {
             return formatResult({
@@ -862,6 +900,19 @@ function createServer() {
           }
           return formatResult({ ok: false, error: String(err?.message ?? err) });
         }
+      }
+
+      if (name === "app_scan_replies") {
+        const cur = readConfig();
+        const maxTargets = Math.max(1, Math.min(20, Number(args.limit || 8)));
+        const res = await scanIncomingReplies({
+          config: cur,
+          accountKey: acct,
+          runBridge,
+          trafficGuard: defaultTrafficGuard,
+          maxTargets,
+        });
+        return formatResult({ ...res, quota: todayStats() });
       }
 
       if (name === "app_diary_append") {

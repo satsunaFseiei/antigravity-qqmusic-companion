@@ -377,3 +377,31 @@ test('sanitizeConfig syncs risk.writeDaily and writeHourly upward with comment.d
   assert.equal(low.comment.dailyLimit, 2)
   assert.equal(low.risk.writeDaily, 3)
 })
+
+test('sanitizeConfig preserves digger recommendMode from targets when mention.taste is omitted', () => {
+  const single = sanitizeConfig({
+    mention: {
+      enabled: true,
+      targets: [
+        { id: 't1', name: '好友A', uid: 'uid_a', taste: { recommendMode: 'digger', like: ['后摇'] } },
+      ],
+      selectedIds: ['t1'],
+    },
+  })
+  assert.equal(single.mention.taste.recommendMode, 'digger')
+  assert.equal(single.mention.targets[0].taste.recommendMode, 'digger')
+
+  const multi = sanitizeConfig({
+    mention: {
+      enabled: true,
+      targets: [
+        { id: 't1', name: '好友A', uid: 'uid_a', taste: { recommendMode: 'digger', like: ['后摇'] } },
+        { id: 't2', name: '好友B', uid: 'uid_b', taste: { recommendMode: 'digger', like: ['后摇'] } },
+      ],
+      selectedIds: ['t1', 't2'],
+    },
+  })
+  assert.equal(multi.mention.taste.recommendMode, 'digger')
+  assert.equal(multi.mention.targets[0].taste.recommendMode, 'digger')
+  assert.equal(multi.mention.targets[1].taste.recommendMode, 'digger')
+})

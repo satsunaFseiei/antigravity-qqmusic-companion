@@ -164,7 +164,7 @@ export function buildSchedulePrompt(config = {}, override = {}, personaOverride 
     ? String(personaOverride).trim()
     : String(override?.persona ?? readPersona()).trim()
   if (personaText) {
-    parts.push(`必须严格遵循以下【专属乐评人设】来起草公开日记与评论（若人设要求结尾加专属署名或标签，务必落在评论正文末尾并保持语气一致）：「${personaText.slice(0, 800)}」。`)
+    parts.push(`必须严格遵循以下【专属乐评人设】来起草公开日记与评论（若人设要求结尾加专属署名或标签，务必落在评论正文末尾并保持语气一致）：「${personaText.slice(0, 800)}」（注意：结尾标记请用自然词句如「整专已听。」，避免使用 [xxx · YYYY-MM-DD] 方括号日期模板以免触发平台机审仅自己可见）。`)
   }
 
   parts.push('随后将 2 张专辑的名称、歌手、整专亮点、热评共鸣与 H5 链接追加写入公开日记（qqm diary append --kind public）。')
@@ -174,6 +174,17 @@ export function buildSchedulePrompt(config = {}, override = {}, personaOverride 
     parts.push(`最后挑选 1 张最契合的专辑或其中代表单曲，先干跑确认无误后通过 qqm comment --go 直接发表 1 条真诚评论${mentionTip}，严格遵守每日上限、30 天去重、冷却与风控保护。`)
   } else {
     parts.push('本次仅写公开日记，不要发表评论。')
+  }
+
+  const replyCfg = config.reply || {}
+  if (replyCfg.enabled) {
+    const whoTip = replyCfg.whoFilter === 'everyone' ? '所有人' : '已配置的 @ 指定人或白名单用户'
+    if (replyCfg.replyToIncoming !== false) {
+      parts.push(`【回复巡检】：请先运行 qqm replies-scan 检查我此前评论下的新子评论（仅筛选${whoTip}，单楼层最多 ${replyCfg.maxTurnsPerThread ?? 2} 轮），有合适的新回复时结合原曲/原专真诚回复（qqm comment --reply-id <replyToCmId> --root-id <rootCmId> --go）。`)
+    }
+    if (replyCfg.proactiveHotReply !== false) {
+      parts.push(`【主动回热评】：逛歌读热评/最新评时，若遇到有共鸣的热评或好友评论，也可挑选 1 条使用 --reply-id <目标CmId> --go 礼貌搭话回复（严格遵守每日回复上限 ${replyCfg.dailyLimit ?? 3} 条、冷却与风控保护）。`)
+    }
   }
 
   if (sched.customNote) {

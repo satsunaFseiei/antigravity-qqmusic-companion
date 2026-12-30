@@ -129,6 +129,10 @@ test('MCP App server exposes ui:// resource, entrypoints, and app-only state too
     assert.equal(wsRes.result.structuredContent.ok, true)
     assert.equal(wsRes.result.structuredContent.available, false)
 
+    const scanTool = toolsList.result.tools.find((t) => t.name === 'app_scan_replies')
+    assert.ok(scanTool)
+    assert.deepEqual(scanTool._meta?.ui?.visibility, ['app'])
+
     const claim1 = await rpc.send('tools/call', { name: 'app_claim_schedule_slot', arguments: { slot: '2026-12-29 21:40' } })
     assert.equal(claim1.result.structuredContent.claimed, true)
     const claim2 = await rpc.send('tools/call', { name: 'app_claim_schedule_slot', arguments: { slot: '2026-12-29 21:40' } })

@@ -37,7 +37,8 @@ import { fetchMentionAlbumsPaginated, parseCacheLimit } from './lib/mention-sync
 import { resolvePythonBridge } from './lib/runtime.mjs'
 import { PLUGIN_ROOT, runBridge } from './lib/bridge.mjs'
 import { defaultTrafficGuard, TrafficError } from './lib/traffic.mjs'
-import { canCommentTarget, recordComment, todayStats } from './lib/quota.mjs'
+import { canCommentTarget, canReplyTarget, recordComment, recordReply, todayStats } from './lib/quota.mjs'
+import { scanIncomingReplies } from './lib/reply-scan.mjs'
 import { resolveShareLink } from './lib/share-link.mjs'
 
 function parseArgs(argv) {
@@ -98,7 +99,7 @@ function inferH5Url(bizType, bizId, mid = '', explicitUrl = '') {
   return ''
 }
 
-async function postCommentDirect({ bizType, bizId, content, replyId = '', atList = [], title = '', acct }) {
+async function postCommentDirect({ bizType, bizId, content, replyId = '', rootId = '', replyNick = '', atList = [], title = '', acct }) {
   const opKey = `comment:${bizType}:${bizId}:${replyId}:${content}`
   const res = await defaultTrafficGuard.runGuarded({
     kind: 'write',
@@ -112,8 +113,13 @@ async function postCommentDirect({ bizType, bizId, content, replyId = '', atList
     },
   })
   if (res.ok) {
-    recordComment({ bizType, bizId, title, cmId: res.cmId || '', content })
-    appendLog({ kind: 'comment-sent', target: `${bizType}:${bizId}`, title, cmId: res.cmId || '', note: content.slice(0, 60) })
+    if (replyId) {
+      recordReply({ bizType, bizId, title, replyToCmId: replyId, rootCmId: rootId || replyId, cmId: res.cmId || '', nick: replyNick, content })
+      appendLog({ kind: 'reply-sent', target: `${bizType}:${bizId}`, title, cmId: res.cmId || '', note: `${replyNick ? `回复 ${replyNick}：` : ''}${content.slice(0, 60)}` })
+    } else {
+      recordComment({ bizType, bizId, title, cmId: res.cmId || '', content })
+      appendLog({ kind: 'comment-sent', target: `${bizType}:${bizId}`, title, cmId: res.cmId || '', note: content.slice(0, 60) })
+    }
   } else {
     appendLog({ kind: 'comment-failed', target: `${bizType}:${bizId}`, title, note: String(res.msg || res.error || '').slice(0, 120) })
   }
@@ -636,27 +642,60 @@ async function main() {
       return
     }
 
+    if (cmd === 'replies-scan') {
+      const cfg = readConfig()
+      const maxTargets = Math.max(1, Math.min(20, Number(flags.limit || 8)))
+      const res = await scanIncomingReplies({
+        config: cfg,
+        accountKey: acct,
+        runBridge,
+        trafficGuard: defaultTrafficGuard,
+        maxTargets,
+      })
+      out({ ...res, quota: todayStats() }, res.ok ? 0 : 1)
+      return
+    }
+
     if (cmd === 'comment') {
       const cfg = readConfig()
-      if (cfg.comment?.enabled === false && !flags['force-direct']) {
-        out({ ok: false, error: '评论功能已在配置中关闭（comment.enabled=false）' }, 1)
-        return
-      }
       const bizType = String(flags.type || 'song').toLowerCase()
       const bizId = Number(flags.id)
       const rawContent = String(flags.content || '').trim()
-      const replyId = String(flags['reply-id'] || '')
+      const replyId = String(flags['reply-id'] || '').trim()
+      const rootId = String(flags['root-id'] || replyId).trim()
+      const replyNick = String(flags['reply-nick'] || '').trim()
+      const isReply = Boolean(replyId)
+
+      if (!isReply && cfg.comment?.enabled === false && !flags['force-direct']) {
+        out({ ok: false, error: '评论功能已在配置中关闭（comment.enabled=false）' }, 1)
+        return
+      }
+      if (isReply && cfg.reply?.enabled === false && !flags['force-direct']) {
+        out({ ok: false, error: '评论区自动回复已在配置中关闭（reply.enabled=false）' }, 1)
+        return
+      }
       if (!Number.isInteger(bizId) || bizId <= 0) { out({ ok: false, error: '请提供有效的数字 --id' }, 1); return }
       if (!rawContent) { out({ ok: false, error: '请提供 --content 评论内容' }, 1); return }
-      const content = flags['no-mention'] ? rawContent : applyMention(rawContent, cfg.mention)
-      const atList = flags['no-mention'] ? [] : buildAtList(content, cfg.mention)
 
-      const quotaCheck = canCommentTarget({
-        bizType,
-        bizId,
-        dailyLimit: Number(cfg.comment?.dailyLimit ?? 3),
-        dedupDays: Number(cfg.comment?.dedupDays ?? 30),
-      })
+      const shouldMention = isReply
+        ? (!flags['no-mention'] && Boolean(cfg.reply?.attachMentionOnReply))
+        : !flags['no-mention']
+      const content = shouldMention ? applyMention(rawContent, cfg.mention) : rawContent
+      const atList = shouldMention ? buildAtList(content, cfg.mention) : []
+
+      const quotaCheck = isReply
+        ? canReplyTarget({
+            replyToCmId: replyId,
+            rootCmId: rootId,
+            dailyReplyLimit: Number(cfg.reply?.dailyLimit ?? 3),
+            maxTurnsPerThread: Number(cfg.reply?.maxTurnsPerThread ?? 2),
+          })
+        : canCommentTarget({
+            bizType,
+            bizId,
+            dailyLimit: Number(cfg.comment?.dailyLimit ?? 3),
+            dedupDays: Number(cfg.comment?.dedupDays ?? 30),
+          })
       if (!quotaCheck.ok && !flags['ignore-quota']) {
         out({ ok: false, skipped: true, reason: quotaCheck.reason }, 1)
         return
@@ -666,8 +705,11 @@ async function main() {
         out({
           ok: true,
           dryRun: true,
+          isReply,
           bizType,
           bizId,
+          replyId: replyId || undefined,
+          rootId: isReply ? rootId : undefined,
           content,
           atList,
           message: '干跑预览（未实际发送）。确认发送请加 --go。',
@@ -675,7 +717,7 @@ async function main() {
         return
       }
 
-      const res = await postCommentDirect({ bizType, bizId, content, replyId, atList, title: flags.title || '', acct })
+      const res = await postCommentDirect({ bizType, bizId, content, replyId, rootId, replyNick, atList, title: flags.title || '', acct })
       out(res, res.ok ? 0 : 1)
       return
     }
@@ -778,7 +820,8 @@ async function main() {
         'recommend --kind home|guess|radar|newsong|songlist [--num 15]',
         'taste [--num 15]',
         'comments --type song|album|playlist --id <bizId> [--kind hot|new|recommend]',
-        'comment --type song|album|playlist --id <bizId> --content <text> [--no-mention] [--go]',
+        'replies-scan [--limit 8]',
+        'comment --type song|album|playlist --id <bizId> --content <text> [--reply-id <id>] [--root-id <id>] [--reply-nick <nick>] [--no-mention] [--go]',
         'diary append --kind public|private --text <text> | read --kind public|private',
         'config get | set --key <dot.path> --value <val>',
         'traffic status | resume --go',

@@ -106,6 +106,17 @@ interface TriggerConfig {
   model: "flash" | "pro" | "flash_lite";
 }
 
+interface ReplyConfig {
+  enabled: boolean;
+  replyToIncoming: boolean;
+  proactiveHotReply: boolean;
+  whoFilter: "mention_only" | "everyone";
+  whitelistUins: string[];
+  dailyLimit: number;
+  maxTurnsPerThread: number;
+  attachMentionOnReply: boolean;
+}
+
 interface StateSnapshot {
   version: string;
   configPath: string;
@@ -114,6 +125,7 @@ interface StateSnapshot {
     self?: { musicid: number; name: string; encryptUin: string; loginType: number };
     preferences: { like: string[]; artists: string[]; dislike: string[]; preferKind: "album" | "song" };
     comment: { enabled: boolean; mode: "direct"; dailyLimit: number; dedupDays: number };
+    reply?: ReplyConfig;
     mention?: {
       enabled: boolean;
       name: string;
@@ -142,7 +154,7 @@ interface StateSnapshot {
     writeToday: number;
     limits: { readDaily: number; writeDaily: number; minGapMs: number; writeGapSec: number };
   };
-  quota: { today: string; commentsToday: number; totalTargets: number };
+  quota: { today: string; commentsToday: number; totalTargets: number; repliesToday?: number; totalReplied?: number; recentReplies?: Array<any> };
   persona: string;
   diaryPublic: string;
   diaryPrivate: string;
@@ -202,6 +214,8 @@ let activeTasteTargetId: string | null = null;
 let lastFallbackPrompt = "";
 let triggerDraft: TriggerConfig | null = null;
 let workspaceListCache: Array<{ projectId: string; latestTitle: string; count: number }> | null = null;
+let discoverReplyTarget: { id: string; rootId: string; nick: string; content: string } | null = null;
+let replyScanResult: { checkedTargets: number; trackedCount: number; pendingReplies: Array<any>; errors?: Array<any> } | null = null;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -296,6 +310,7 @@ function eventLabel(kind: string) {
     "draft-queued": "草稿入队",
     "draft-dropped": "否决草稿",
     "comment-sent": "已发表评论",
+    "reply-sent": "已回复评论",
     "comment-failed": "评论发送失败",
     "diary-public": "更新公开日记",
     "diary-private": "更新私人笔记",
@@ -472,7 +487,7 @@ function buildCommentActionClause(cfg: StateSnapshot["config"]): string {
 function buildPersonaClause(): string {
   const p = String(state?.persona || "").trim();
   if (!p) return "";
-  return `。起草评论与公开日记时必须严格遵循我的【专属乐评人设】（若要求结尾打上专属签名/标签，务必加在评论末尾）：「${p.slice(0, 600)}」`;
+  return `。起草评论与公开日记时必须严格遵循我的【专属乐评人设】（若要求结尾打上专属签名/标签，务必加在评论末尾）：「${p.slice(0, 600)}」（注意：结尾标记请用自然词句如「整专已听。」，避免使用 [xxx · YYYY-MM-DD] 方括号日期模板以免触发平台机审仅自己可见）`;
 }
 
 function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: RecommendMode): string {
@@ -497,11 +512,23 @@ function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: Recommend
   }
   const clause = buildCommentActionClause(cfg);
   const personaClause = buildPersonaClause();
+  const replyCfg = cfg.reply;
+  const replyParts: string[] = [];
+  if (replyCfg?.enabled) {
+    const whoTip = replyCfg.whoFilter === "everyone" ? "所有人" : "已配置的 @ 指定人或白名单用户";
+    if (replyCfg.replyToIncoming !== false) {
+      replyParts.push(`先运行 qqm replies-scan 巡检新回复（仅筛选${whoTip}，单楼层最多 ${replyCfg.maxTurnsPerThread ?? 2} 轮），有合适新回复就用 qqm comment --reply-id <replyToCmId> --root-id <rootCmId> --go 真诚回复`);
+    }
+    if (replyCfg.proactiveHotReply !== false) {
+      replyParts.push(`逛歌读热评时遇到有共鸣的热评或好友评论也可挑 1 条用 --reply-id 礼貌搭话（遵守每日回复上限 ${replyCfg.dailyLimit ?? 3} 条）`);
+    }
+  }
+  const replyClause = replyParts.length ? `。另外开启了自动回复：${replyParts.join("；")}` : "";
   if (mode === "revisit_fav") {
     const who = tagsText || "目标好友";
     const multiTip = isMulti ? "（优先挑大家共同收藏或共同常听歌手的旧专）" : "";
     const tasteLine = tasteBits.length ? `（参考喜好：${tasteBits.join("；")}）` : "";
-    return `请用 qqmusic-companion 插件检查状态，进入【重温收藏专辑】模式：从已记住的 ${who} 公开收藏专辑${multiTip}${tasteLine}中挑出 2 张值得重温的旧专（必要时可用 qqm user-albums 翻页），读取热评后把重温推荐写入公开日记${clause}${personaClause}`;
+    return `请用 qqmusic-companion 插件检查状态，进入【重温收藏专辑】模式：从已记住的 ${who} 公开收藏专辑${multiTip}${tasteLine}中挑出 2 张值得重温的旧专（必要时可用 qqm user-albums 翻页），读取热评后把重温推荐写入公开日记${clause}${replyClause}${personaClause}`;
   }
   if (mode === "digger") {
     const refLine = tasteBits.length
@@ -509,7 +536,7 @@ function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: Recommend
         ? `，结合多人（${tagsText}）共同喜好交集（${tasteBits.join("；")}）`
         : `，结合 ${tagsText} 的喜好（${tasteBits.join("；")}）`)
       : "";
-    return `请用 qqmusic-companion 插件检查状态，进入【Digger 淘碟（真小众高质量专辑挖掘）】模式：务必先运行 qqm digger（通过相似独立音乐人裂变与深层分页量化筛碟），按我的口味${refLine}，严格筛选「真正小众且高质量」的专辑（专辑评论数 3~800 条、曲目 ≥ 4 首优先全长专辑、绝不推荐大众爆款/翻唱/DJ拼盘/口水热歌，并避开已收藏与历史日记推荐），挑选 2 张冷门佳作细读曲目、厂牌/流派与乐评，把深度推荐写入公开日记${clause}${personaClause}`;
+    return `请用 qqmusic-companion 插件检查状态，进入【Digger 淘碟（真小众高质量专辑挖掘）】模式：务必先运行 qqm digger（通过相似独立音乐人裂变与深层分页量化筛碟），按我的口味${refLine}，严格筛选「真正小众且高质量」的专辑（专辑评论数 3~800 条、曲目 ≥ 4 首优先全长专辑、绝不推荐大众爆款/翻唱/DJ拼盘/口水热歌，并避开已收藏与历史日记推荐），挑选 2 张冷门佳作细读曲目、厂牌/流派与乐评，把深度推荐写入公开日记${clause}${replyClause}${personaClause}`;
   }
   const preferText = cfg.preferences?.preferKind === "song" ? "单曲" : "值得整专听的专辑";
   const refLine = tasteBits.length
@@ -517,7 +544,7 @@ function buildQuickPrompt(cfg: StateSnapshot["config"], modeOverride?: Recommend
       ? `，并结合多人（${tagsText}）共同喜好分析（${tasteBits.join("；")}）避开多方已收藏`
       : `，并结合 ${tagsText} 的喜好（${tasteBits.join("；")}）避开双方已收藏`)
     : "";
-  return `请用 qqmusic-companion 插件检查状态，进入【推荐新专辑】模式：按我的口味${refLine}，找 2 张${preferText}，读取热评后把推荐写入公开日记${clause}${personaClause}`;
+  return `请用 qqmusic-companion 插件检查状态，进入【推荐新专辑】模式：按我的口味${refLine}，找 2 张${preferText}，读取热评后把推荐写入公开日记${clause}${replyClause}${personaClause}`;
 }
 
 function ensureScheduleDraft(cfg: StateSnapshot["config"]): ScheduleConfig {
@@ -687,8 +714,8 @@ function renderOverview(container: HTMLElement) {
           }, 50);
         },
       },
-        el("div", { class: "stat-k", text: "今日评论 / 上限 ↗" }),
-        el("div", { class: "stat-v", text: `${quota.commentsToday} / ${config.comment.dailyLimit}` }),
+        el("div", { class: "stat-k", text: "今日主评 / 回复 ↗" }),
+        el("div", { class: "stat-v", text: `${quota.commentsToday}/${config.comment.dailyLimit} · 回 ${quota.repliesToday ?? 0}/${config.reply?.dailyLimit ?? 3}` }),
       ),
       el("div", { class: "stat" },
         el("div", { class: "stat-k", text: "今日读取请求" }),
@@ -798,6 +825,28 @@ function renderOverview(container: HTMLElement) {
           },
         }),
         el("button", { class: "btn", text: "去寻碟", onclick: () => switchTab("discover") }),
+        config.reply?.enabled
+          ? el("button", {
+              class: "btn",
+              text: busyKey === "scanReply" ? "巡检中…" : "巡检新回复",
+              disabled: busyKey === "scanReply",
+              onclick: async () => {
+                busyKey = "scanReply"; render();
+                try {
+                  const res = await callTool<any>("app_scan_replies", { limit: 8 });
+                  if (res?.ok) {
+                    replyScanResult = res;
+                    if (res.quota && state) state.quota = res.quota;
+                    showToast(`巡检完成：${res.checkedTargets} 个目标，待回复 ${res.pendingReplies?.length || 0} 条`, "ok");
+                    if (res.pendingReplies?.length) switchTab("settings");
+                  } else {
+                    showToast(res?.error || "巡检失败", "err");
+                  }
+                } catch (e: any) { showToast(e?.message || e, "err"); }
+                busyKey = ""; render();
+              },
+            })
+          : null,
         el("button", { class: "btn", text: "定时触发", onclick: () => switchTab("schedule") }),
         el("button", { class: "btn", text: "写日记", onclick: () => switchTab("diary") }),
       ),
@@ -959,7 +1008,13 @@ function renderDiscover(container: HTMLElement) {
   if (discoverDetail) {
     const isAlbum = Boolean(discoverDetail.album);
     const meta = isAlbum ? discoverDetail.album : discoverDetail.song;
-    const cmText = el("textarea", { class: "textarea", rows: 3, placeholder: "写一条真诚、有具体听感的评论草稿..." });
+    const cmText = el("textarea", {
+      class: "textarea",
+      rows: 3,
+      placeholder: discoverReplyTarget
+        ? `写一条真诚的回复给 @${discoverReplyTarget.nick || "听友"}...`
+        : "写一条真诚、有具体听感的评论...",
+    });
     const detCard = el("div", { class: "card" },
       el("div", { class: "card-head" },
         el("div", null,
@@ -968,7 +1023,7 @@ function renderDiscover(container: HTMLElement) {
         ),
         el("div", { class: "btn-row" },
           meta.h5Url ? el("button", { class: "link-btn", text: "打开 ↗", onclick: () => openExternal(meta.h5Url) }) : null,
-          el("button", { class: "btn btn-sm", text: "返回列表", onclick: () => { discoverDetail = null; render(); } }),
+          el("button", { class: "btn btn-sm", text: "返回列表", onclick: () => { discoverDetail = null; discoverReplyTarget = null; render(); } }),
         ),
       ),
       isAlbum && meta.desc ? el("div", { class: "row-hint", style: "margin-bottom:8px", text: meta.desc.slice(0, 260) }) : null,
@@ -984,28 +1039,44 @@ function renderDiscover(container: HTMLElement) {
         ? el("div", { class: "diary-view", style: "margin-top:8px; max-height:160px", text: discoverDetail.lyric.slice(0, 1200) })
         : null,
       el("div", { class: "row-col", style: "margin-top:8px" },
-        el("div", { class: "row-label", text: "发表评论" }),
+        el("div", { style: "display:flex; align-items:center; justify-content:space-between; gap:8px" },
+          el("div", { class: "row-label", text: discoverReplyTarget ? `正在回复 @${discoverReplyTarget.nick || "听友"}` : "发表评论" }),
+          discoverReplyTarget
+            ? el("button", { class: "link-btn", text: "取消回复", onclick: () => { discoverReplyTarget = null; render(); } })
+            : null,
+        ),
+        discoverReplyTarget
+          ? el("div", { class: "pill-row", text: `原评论：${discoverReplyTarget.content.slice(0, 80)}` })
+          : null,
         cmText,
         el("div", { class: "btn-row" },
           el("button", {
             class: "btn btn-primary btn-sm",
-            text: busyKey === "post" ? "发送中…" : "直接发表评论",
+            text: busyKey === "post" ? "发送中…" : (discoverReplyTarget ? "发送回复" : "直接发表评论"),
             disabled: busyKey === "post",
             onclick: async () => {
-              if (!cmText.value.trim()) { showToast("请先输入评论正文", "err"); return; }
+              if (!cmText.value.trim()) { showToast("请先输入正文", "err"); return; }
               busyKey = "post"; render();
               try {
-                const res = await callTool<any>("app_comment_post", {
+                const payload: Record<string, any> = {
                   bizType: isAlbum ? "album" : "song",
                   bizId: meta.id,
                   title: meta.name,
                   content: cmText.value.trim(),
-                });
+                };
+                if (discoverReplyTarget) {
+                  payload.replyId = discoverReplyTarget.id;
+                  payload.rootId = discoverReplyTarget.rootId;
+                  payload.replyNick = discoverReplyTarget.nick;
+                }
+                const res = await callTool<any>("app_comment_post", payload);
                 if (state && res.quota) state.quota = res.quota;
                 if (state && res.traffic) state.traffic = res.traffic;
                 if (res.ok) {
                   cmText.value = "";
-                  showToast(`已发表评论（cmId=${res.cmId || "ok"}）`, "ok");
+                  const wasReply = Boolean(discoverReplyTarget);
+                  discoverReplyTarget = null;
+                  showToast(`${wasReply ? "已回复评论" : "已发表评论"}（cmId=${res.cmId || "ok"}）`, "ok");
                 } else {
                   showToast(`发送失败：${res.error || res.msg || "未知错误"}`, "err", res.verifyUrl || "");
                 }
@@ -1043,7 +1114,24 @@ function renderDiscover(container: HTMLElement) {
               el("div", { class: "item" },
                 el("div", { class: "item-top" },
                   el("span", { class: "row-label", text: c.nick || "听友" }),
-                  el("span", { class: "row-hint", text: `👍 ${c.praiseNum || 0}` }),
+                  el("div", { style: "display:flex; gap:8px; align-items:center" },
+                    el("span", { class: "row-hint", text: `👍 ${c.praiseNum || 0}` }),
+                    c.id
+                      ? el("button", {
+                          class: "link-btn",
+                          text: "回复",
+                          onclick: () => {
+                            discoverReplyTarget = {
+                              id: c.id,
+                              rootId: c.id,
+                              nick: c.nick || "听友",
+                              content: String(c.content || ""),
+                            };
+                            render();
+                          },
+                        })
+                      : null,
+                  ),
                 ),
                 el("div", { class: "row-hint", style: "color:var(--text-2); margin-top:4px", text: c.content }),
               ),
@@ -1865,7 +1953,7 @@ function renderSettings(container: HTMLElement) {
                   return t;
                 });
                 return saveConfigPatch({
-                  mention: { targets: nextTargets },
+                  mention: { targets: nextTargets, taste: { recommendMode: modeVal } },
                   schedule: { mode: modeVal },
                 }, isMulti ? `已保存 @${activeTarget.name} 喜好并刷新共同分析` : "已记住 TA 的喜好");
               },
@@ -1895,6 +1983,138 @@ function renderSettings(container: HTMLElement) {
         el("div", { class: "row-col" }, el("div", { class: "row-label", text: `@${mLabel} 不喜欢 / 避雷` }), disInp),
         el("div", { class: "row-col" }, el("div", { class: "row-label", text: "补充备注" }), noteTa),
         sampleWrap,
+      ),
+    );
+  }
+
+  // Card 2b-reply: Comment auto-reply rules (incoming scan + proactive hot reply)
+  if (match("回复 自动回复 巡检 楼层 盖楼 白名单 reply scan")) {
+    const rep: ReplyConfig = config.reply ?? {
+      enabled: false,
+      replyToIncoming: true,
+      proactiveHotReply: true,
+      whoFilter: "mention_only",
+      whitelistUins: [],
+      dailyLimit: 3,
+      maxTurnsPerThread: 2,
+      attachMentionOnReply: false,
+    };
+    const whoSel = el("select", { class: "select" },
+      el("option", { value: "mention_only", text: "仅回复 @ 指定人 / 白名单", selected: rep.whoFilter !== "everyone" }),
+      el("option", { value: "everyone", text: "回复所有人", selected: rep.whoFilter === "everyone" }),
+    );
+    const wlInp = el("input", {
+      class: "input mono",
+      style: "width:100%",
+      value: (rep.whitelistUins || []).join("，"),
+      placeholder: "逗号分隔（自动包含已配置的 @ 指定人 encryptUin）",
+    });
+    const rLimitInp = el("input", { class: "input input-num", type: "number", min: 0, max: 15, value: String(rep.dailyLimit) });
+    const rTurnsInp = el("input", { class: "input input-num", type: "number", min: 1, max: 5, value: String(rep.maxTurnsPerThread) });
+
+    const scanBtn = el("button", {
+      class: "btn btn-sm",
+      text: busyKey === "scanReply" ? "巡检中…" : "立即巡检新回复",
+      disabled: busyKey === "scanReply",
+      onclick: async () => {
+        busyKey = "scanReply"; render();
+        try {
+          const res = await callTool<any>("app_scan_replies", { limit: 8 });
+          if (res?.ok) {
+            replyScanResult = res;
+            if (res.quota && state) state.quota = res.quota;
+            showToast(`巡检完成：${res.checkedTargets} 个目标，待回复 ${res.pendingReplies?.length || 0} 条`, "ok");
+          } else {
+            showToast(res?.error || "巡检失败", "err");
+          }
+        } catch (e: any) {
+          showToast(`巡检失败：${e?.message || e}`, "err");
+        }
+        busyKey = ""; render();
+      },
+    });
+
+    const scanListEl = replyScanResult
+      ? (replyScanResult.pendingReplies.length
+          ? el("div", { class: "row-col", style: "gap:5px; margin-top:6px" },
+              el("div", { class: "row-label", text: `待回复列表（${replyScanResult.pendingReplies.length} 条）` }),
+              ...replyScanResult.pendingReplies.map((r: any) =>
+                el("div", { class: "item" },
+                  el("div", { class: "item-top" },
+                    el("span", { class: "row-label", text: `@${r.nick || "听友"} · ${r.title || r.target}` }),
+                    el("button", {
+                      class: "btn btn-sm btn-primary",
+                      text: "让 AI 回复",
+                      onclick: () => askAgent(
+                        `请针对 ${r.bizType}:${r.bizId}（《${r.title || r.target}》）评论区中 @${r.nick || "听友"} 的回复「${r.content}」，结合原评论「${r.rootPreview || ""}」和作品特色，通过 qqm comment --type ${r.bizType} --id ${r.bizId} --reply-id "${r.replyToCmId}" --root-id "${r.rootCmId}" --reply-nick "${r.nick || ""}" --title "${r.title || ""}" --content "<真诚自然的回复>" --go 发表回复${buildPersonaClause()}。`,
+                        `回复 @${r.nick || "听友"} 的评论`,
+                      ),
+                    }),
+                  ),
+                  el("div", { class: "row-hint", style: "color:var(--text-2); margin-top:3px", text: r.content }),
+                ),
+              ),
+            )
+          : el("div", { class: "row-hint", text: `上次巡检 ${replyScanResult.checkedTargets} 个目标（共追踪 ${replyScanResult.trackedCount} 条评论），暂无符合规则的新回复。` }))
+      : null;
+
+    container.appendChild(
+      el("div", { class: "card" },
+        el("div", { class: "card-head" },
+          el("div", { style: "display:flex; align-items:center; gap:6px" },
+            el("div", { class: "card-title", text: "评论区自动回复规则" }),
+            el("span", { class: `title-badge ${rep.enabled ? "ok" : ""}`, text: rep.enabled ? `今日已回 ${state.quota.repliesToday ?? 0}/${rep.dailyLimit}` : "已关闭" }),
+          ),
+          el("div", { class: "btn-row" },
+            scanBtn,
+            el("button", {
+              class: "btn btn-sm btn-primary",
+              text: "应用",
+              onclick: () => saveConfigPatch({
+                reply: {
+                  enabled: rep.enabled,
+                  replyToIncoming: rep.replyToIncoming,
+                  proactiveHotReply: rep.proactiveHotReply,
+                  whoFilter: whoSel.value === "everyone" ? "everyone" : "mention_only",
+                  whitelistUins: wlInp.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean),
+                  dailyLimit: Math.max(0, Math.min(15, Math.floor(Number(rLimitInp.value) || 0))),
+                  maxTurnsPerThread: Math.max(1, Math.min(5, Math.floor(Number(rTurnsInp.value) || 2))),
+                  attachMentionOnReply: rep.attachMentionOnReply,
+                },
+              }, "自动回复规则已保存"),
+            }),
+          ),
+        ),
+        el("div", { class: "row" },
+          el("div", null,
+            el("div", { class: "row-label", text: "开启评论区自动回复" }),
+            el("div", { class: "row-hint", text: "同时控制巡检回评、逛歌主动回热评与定时自动回复" }),
+          ),
+          makeSwitch(rep.enabled, (v) => saveConfigPatch({ reply: { enabled: v } }, v ? "已开启评论区自动回复" : "已关闭评论区自动回复")),
+        ),
+        el("div", { class: "row" },
+          el("div", { class: "row-label", text: "模式 1：巡检回复「回复我的评论」" }),
+          makeSwitch(rep.replyToIncoming, (v) => saveConfigPatch({ reply: { replyToIncoming: v } })),
+        ),
+        el("div", { class: "row" },
+          el("div", { class: "row-label", text: "模式 2：逛歌时主动回复热评 / 好友评论" }),
+          makeSwitch(rep.proactiveHotReply, (v) => saveConfigPatch({ reply: { proactiveHotReply: v } })),
+        ),
+        el("div", { class: "row" }, el("div", { class: "row-label", text: "回复对象范围" }), whoSel),
+        el("div", { class: "row-col" }, el("div", { class: "row-label", text: "额外白名单 encryptUin" }), wlInp),
+        el("div", { class: "row" }, el("div", { class: "row-label", text: "每日回复上限" }), rLimitInp),
+        el("div", { class: "row" },
+          el("div", null,
+            el("div", { class: "row-label", text: "同楼层最多回复轮次" }),
+            el("div", { class: "row-hint", text: "防无限接龙，建议 1~2 轮" }),
+          ),
+          rTurnsInp,
+        ),
+        el("div", { class: "row" },
+          el("div", { class: "row-label", text: "回复时自动附带 @ 指定人" }),
+          makeSwitch(rep.attachMentionOnReply, (v) => saveConfigPatch({ reply: { attachMentionOnReply: v } })),
+        ),
+        scanListEl,
       ),
     );
   }

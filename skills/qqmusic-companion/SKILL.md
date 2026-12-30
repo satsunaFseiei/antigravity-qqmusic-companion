@@ -91,7 +91,7 @@ node "~/.gemini/config/plugins/qqmusic-companion/tools/qqm.mjs" <命令>
 
 ### 3. 在评论区留评（低频直发 + 硬风控护栏）
 
-`config.json` 固定为 `direct` 低频直发模式，受每日上限 `3` 条、同一目标 `30` 天去重、写操作冷却 `180` 秒（硬下限 `60` 秒）、防重复写与风控熔断保护。**每次起草评论前请先确保已通过 `qqm persona` 读取专属乐评人设**；若人设要求精简克制或结尾加专属标签/署名，务必完整体现在 `--content` 中。
+`config.json` 固定为 `direct` 低频直发模式，受每日上限 `3` 条、同一目标 `30` 天去重、写操作冷却 `180` 秒（硬下限 `60` 秒）、防重复写与风控熔断保护。**每次起草评论前请先确保已通过 `qqm persona` 读取专属乐评人设**；若人设要求精简克制或结尾加专属标签/署名，务必完整体现在 `--content` 中（结尾标记请用自然词句如「整专已听。」，避免使用 `[xxx · YYYY-MM-DD]` 方括号日期模板以免触发平台机审仅自己可见）。
 
 ```powershell
 # 先读取人设约束：
@@ -100,6 +100,10 @@ qqm persona
 qqm comment --type album --id <数字bizId> --mid <mid> --title "专辑名" --content "按人设语气写的真诚评论 + 专属标签"
 # 真正发表（自动附带已启用的 @指定人）：
 qqm comment --type album --id <数字bizId> --mid <mid> --title "专辑名" --content "按人设语气写的真诚评论 + 专属标签" --go
+# 巡检我发过评论下的新子评论（仅回复满足 reply 规则的用户与轮次）：
+qqm replies-scan --limit 8
+# 盖楼回复某条评论（受 reply.enabled、每日回复上限、单条去重与同楼层轮次上限保护）：
+qqm comment --type song --id <数字bizId> --reply-id <目标CmId> --root-id <根CmId> --reply-nick "昵称" --content "真诚的回复" --go
 ```
 
 ### 4. 管理多个 `@` 指定人、共同喜好分析与三模式（推荐新专辑 / 重温收藏 / Digger 淘碟）

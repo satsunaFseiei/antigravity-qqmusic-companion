@@ -25,6 +25,16 @@ export const DEFAULTS = {
     dailyLimit: 3,
     dedupDays: 30,
   },
+  reply: {
+    enabled: false,
+    replyToIncoming: true,
+    proactiveHotReply: true,
+    whoFilter: 'mention_only', // 'mention_only' | 'everyone'
+    whitelistUins: [],
+    dailyLimit: 3,
+    maxTurnsPerThread: 2,
+    attachMentionOnReply: false,
+  },
   mention: {
     enabled: false,
     name: '', // 兼容派生：当前已选对象昵称（单人或逗号拼接多人）
@@ -497,6 +507,20 @@ export function sanitizeConfig(cfg) {
   const dd = Number(next.comment.dedupDays)
   next.comment.dedupDays = Number.isFinite(dd) ? Math.min(365, Math.max(0, Math.floor(dd))) : 30
 
+  const rawReply = next.reply && typeof next.reply === 'object' ? next.reply : {}
+  const rLimit = Number(rawReply.dailyLimit)
+  const rTurns = Number(rawReply.maxTurnsPerThread)
+  next.reply = {
+    enabled: Boolean(rawReply.enabled),
+    replyToIncoming: rawReply.replyToIncoming !== false,
+    proactiveHotReply: rawReply.proactiveHotReply !== false,
+    whoFilter: rawReply.whoFilter === 'everyone' ? 'everyone' : 'mention_only',
+    whitelistUins: cleanStringList(rawReply.whitelistUins, 30),
+    dailyLimit: Number.isFinite(rLimit) ? Math.min(15, Math.max(0, Math.floor(rLimit))) : 3,
+    maxTurnsPerThread: Number.isFinite(rTurns) ? Math.min(5, Math.max(1, Math.floor(rTurns))) : 2,
+    attachMentionOnReply: Boolean(rawReply.attachMentionOnReply),
+  }
+
   const rawMention = cfg?.mention && typeof cfg.mention === 'object' ? cfg.mention : {}
   const mentionObj = next.mention && typeof next.mention === 'object' ? next.mention : { ...DEFAULTS.mention }
   const fallbackMode = normalizeRecommendMode(mentionObj.taste?.recommendMode)
@@ -553,7 +577,11 @@ export function sanitizeConfig(cfg) {
   } else if (selectedTargets.length >= 2) {
     derivedName = selectedTargets.map((t) => t.name).filter(Boolean).join('，')
     derivedUid = selectedTargets.map((t) => t.uid).filter(Boolean).join(',')
-    const shared = analyzeSharedTaste(selectedTargets, fallbackMode)
+    const explicitMentionMode = RECOMMEND_MODES.includes(rawMention.taste?.recommendMode)
+      ? rawMention.taste.recommendMode
+      : null
+    const targetMode = selectedTargets.find((t) => RECOMMEND_MODES.includes(t.taste?.recommendMode))?.taste?.recommendMode || null
+    const shared = analyzeSharedTaste(selectedTargets, explicitMentionMode || targetMode || fallbackMode)
     derivedTaste = shared.effectiveTaste
   } else {
     derivedTaste = sanitizeTasteObject(rawMention.taste || mentionObj.taste || {}, fallbackMode)

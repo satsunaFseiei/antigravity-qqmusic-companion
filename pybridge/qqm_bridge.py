@@ -274,15 +274,37 @@ def _normalize_singer_search(sg: Any) -> dict[str, Any]:
 
 def _normalize_comment(cm: Any) -> dict[str, Any]:
     d = cm.model_dump() if hasattr(cm, "model_dump") else (cm if isinstance(cm, dict) else {})
+    raw_subs = d.get("sub_comments") or d.get("SubComments") or []
+    subs: list[dict[str, Any]] = []
+    for sc in raw_subs:
+        if not isinstance(sc, dict):
+            continue
+        parent = sc.get("ParentComment") or sc.get("parent_comment") or {}
+        if not isinstance(parent, dict):
+            parent = {}
+        subs.append(
+            {
+                "id": str(sc.get("CmId") or sc.get("cmid") or ""),
+                "nick": str(sc.get("Nick") or sc.get("nick") or ""),
+                "encryptUin": str(sc.get("EncryptUin") or sc.get("encrypt_uin") or ""),
+                "content": str(sc.get("Content") or sc.get("content") or ""),
+                "pubTime": int(sc.get("PubTime") or sc.get("pub_time") or 0),
+                "praiseNum": int(sc.get("PraiseNum") or sc.get("praise_num") or 0),
+                "parentId": str(parent.get("CmId") or parent.get("cmid") or ""),
+                "parentNick": str(parent.get("Nick") or parent.get("nick") or ""),
+            }
+        )
     return {
-        "id": str(d.get("cmid") or ""),
-        "seqNo": str(d.get("seq_no") or ""),
-        "nick": str(d.get("nick") or ""),
-        "content": str(d.get("content") or ""),
-        "pubTime": int(d.get("pub_time") or 0),
-        "praiseNum": int(d.get("praise_num") or 0),
-        "replyCnt": int(d.get("reply_cnt") or 0),
-        "isSelf": bool(d.get("is_self")),
+        "id": str(d.get("cmid") or d.get("CmId") or ""),
+        "seqNo": str(d.get("seq_no") or d.get("SeqNo") or ""),
+        "nick": str(d.get("nick") or d.get("Nick") or ""),
+        "encryptUin": str(d.get("encrypt_uin") or d.get("EncryptUin") or ""),
+        "content": str(d.get("content") or d.get("Content") or ""),
+        "pubTime": int(d.get("pub_time") or d.get("PubTime") or 0),
+        "praiseNum": int(d.get("praise_num") or d.get("PraiseNum") or 0),
+        "replyCnt": int(d.get("reply_cnt") or d.get("ReplyCnt") or 0),
+        "isSelf": bool(d.get("is_self") or d.get("IsSelf")),
+        "subComments": subs,
     }
 
 
